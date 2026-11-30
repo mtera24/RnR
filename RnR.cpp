@@ -2309,6 +2309,28 @@ static bool testResampleCSV(const char* filename)
     return result;
 }
 
+// 現在のUTC日時をISO 8601形式で取得する。
+static std::string getCurrentDateTimeUTC()
+{
+    SYSTEMTIME st = {};
+    GetSystemTime(&st);
+
+    char buffer[32] = {};
+
+    snprintf(
+        buffer,
+        sizeof(buffer),
+        "%04d-%02d-%02dT%02d:%02d:%02dZ",
+        static_cast<int>(st.wYear),
+        static_cast<int>(st.wMonth),
+        static_cast<int>(st.wDay),
+        static_cast<int>(st.wHour),
+        static_cast<int>(st.wMinute),
+        static_cast<int>(st.wSecond));
+
+    return std::string(buffer);
+}
+
 // 出力先と同じディレクトリに一時ファイルを生成する。
 // 成功時はtrue、失敗時はfalseを返す。
 static bool createCSVOutputTempFile(
@@ -2615,6 +2637,35 @@ static bool writeMotionCSV(
     return true;
 }
 
+// リサンプリング済みデータをCSV形式で保存する。
+static bool saveResampledMotionCSV(
+    const char* filename,
+    bool overwrite = false)
+{
+    // リサンプリングの完了を確認する。
+    if (!ResampledDataReady)
+    {
+        fprintf(stderr, "Resampled data is not ready.\n");
+        return false;
+    }
+
+    // RAWデータのメタデータをコピーする。
+    MotionCSVMetadata metadata = rawMetadata;
+
+    // リサンプリング済みデータ用に更新する。
+    metadata.source = "resampled";
+    metadata.created_at = getCurrentDateTimeUTC();
+    metadata.nominal_interval_ms =
+        std::to_string(INTV_RESAMPLE_REPLAY_MS);
+
+    // 共通CSV保存関数を使用する。
+    return writeMotionCSV(
+        filename,
+        replayData,
+        metadata,
+        rawColumns,
+        overwrite);
+}
 
 // 試験専用の一時ファイルを作成する。
 // 既存のCSVファイルを上書きしないために使用する。
@@ -2924,6 +2975,174 @@ catch (const std::bad_alloc&)
     // メモリ確保に失敗した場合は試験を中止する。
     fprintf(stderr,
         "Memory allocation failed. CSV write test cancelled.\n");
+
+    return false;
+}
+
+// リサンプリング済みCSVの保存と再読み込みを検証する。
+static bool testSaveResampledMotionCSV(
+    const char* inputFilename)
+    try
+{
+    // リサンプリング未完了時には保存を拒否することを確認する。
+    char notReadyFilename[MAX_PATH] = {};
+
+    if (!createCSVTestFile(notReadyFilename))
+    {
+        return false;
+    }
+
+    // 上書きを許可しても、未準備状態では保存できないことを確認する。
+    const bool rejected =
+        !saveResampledMotionCSV(notReadyFilename, true);
+
+    // 試験用ファイルを削除する。
+    DeleteFileA(notReadyFilename);
+
+    fprintf(stderr, "Not-ready rejection: %s\n",
+        rejected ? "PASS" : "FAIL");
+
+    if (!rejected)
+    {
+        return false;
+    }
+
+    // CSV読み込みとリサンプリングを行う。
+    if (!readMotionCSV(inputFilename) ||
+        !resampleReplayData())
+    {
+        fprintf(stderr,
+            "Resampled CSV test: input error.\n");
+        return false;
+    }
+
+    // 比較用データを退避する。
+    const std::vector<MotionSample> originalData = replayData;
+
+    // 保存処理によるRAWデータの変更を検出するために退避する。
+    const std::vector<MotionSample> originalRawData = rawData;
+
+    const MotionCSVMetadata originalMetadata = rawMetadata;
+    const MotionCSVColumns originalColumns = rawColumns;
+
+    // 保存後に期待されるメタデータを準備する。
+    MotionCSVMetadata expectedMetadata = originalMetadata;
+    expectedMetadata.source = "resampled";
+    expectedMetadata.nominal_interval_ms =
+        std::to_string(INTV_RESAMPLE_REPLAY_MS);
+
+    // 試験専用の出力ファイルを確保する。
+    char outputFilename[MAX_PATH] = {};
+
+    if (!createCSVTestFile(outputFilename))
+    {
+        return false;
+    }
+
+    // 既存ファイルへの上書きがデフォルトで拒否されることを確認する。
+    const bool overwriteRejected =
+        !saveResampledMotionCSV(outputFilename);
+
+    fprintf(stderr, "Overwrite rejection: %s\n",
+        overwriteRejected ? "PASS" : "FAIL");
+
+    if (!overwriteRejected)
+    {
+        return false;
+    }
+
+    // リサンプリング済みデータを保存する。
+    bool result = saveResampledMotionCSV(
+        outputFilename, true);
+
+    // 保存処理によってRAWデータが変更されていないことを確認する。
+    if (result)
+    {
+        result = equalMotionData(
+            originalRawData, rawData);
+
+        fprintf(stderr, "RAW data preservation: %s\n",
+            result ? "PASS" : "FAIL");
+    }
+
+    // 保存によってRAWメタデータが変更されていないことを確認する。
+    if (result)
+    {
+        result = equalMotionCSVMetadata(
+            originalMetadata, rawMetadata);
+    }
+
+    // 実機再生が許可されていないことを確認する。
+    if (result)
+    {
+        result = !ReplayReady;
+    }
+
+    // 保存したCSVを再読み込みする。
+    if (result)
+    {
+        result = readMotionCSV(outputFilename);
+    }
+
+    // 全サンプルを比較する。
+    if (result)
+    {
+        result = equalMotionData(
+            originalData, rawData);
+    }
+
+    // 作成日時が記録されていることを確認する。
+    if (result)
+    {
+        result = !rawMetadata.created_at.empty();
+    }
+
+    // メタデータを比較する。
+    if (result)
+    {
+        expectedMetadata.created_at =
+            rawMetadata.created_at;
+
+        result = equalMotionCSVMetadata(
+            expectedMetadata, rawMetadata);
+    }
+
+    // 省略可能な列の有無を比較する。
+    if (result)
+    {
+        result = equalMotionCSVColumns(
+            originalColumns, rawColumns);
+    }
+
+    // 実機再生が許可されていないことを再確認する。
+    result = result && !ReplayReady;
+
+    // 試験結果を表示する。
+    fprintf(stderr, "Result: %s\n",
+        result ? "PASS" : "FAIL");
+
+    fprintf(stderr, "Output file: %s\n",
+        outputFilename);
+
+    // 試験成功時は一時ファイルを削除する。
+    // 詳細表示モードでは確認用に残す。
+    if (result && !VerboseMode)
+    {
+        if (!DeleteFileA(outputFilename))
+        {
+            fprintf(stderr,
+                "Cannot delete temporary file: %s\n",
+                outputFilename);
+        }
+    }
+
+    return result;
+}
+catch (const std::bad_alloc&)
+{
+    fprintf(stderr,
+        "Memory allocation failed. "
+        "Resampled CSV test cancelled.\n");
 
     return false;
 }
@@ -3290,35 +3509,6 @@ static bool testWriteMotionCSVUnit()
     return result;
 }
 
-void writeResampledReplayData() {
-    int t;
-    FILE* fp_replay_resample;
-    // write to file
-    fp_replay_resample = fopen(FNAME_REPLAY_RESAMPLE, "w");
-    if (fp_replay_resample== NULL) {
-        fprintf(stderr, "file open failed! : %s \n", FNAME_REPLAY_RESAMPLE);
-        exit(1);
-    }
-    else {
-        fprintf(fp_replay_resample, "# time[ms], position x, y, z [mm], gimbal_angle [rad] \n");
-        for (t = 0; t < end_idx_resample; ++t) {
-            int i;
-            fprintf(fp_replay_resample, "%d, ", replay_timeidx_resample[t]);
-            for (i = 0; i < 3; i++)
-            {
-                fprintf(fp_replay_resample, "%f", replay_position_resample[t][i]);
-               if (i < 2) {
-                   fprintf(fp_replay_resample, ", ");
-
-            }
-
-            }
-            fprintf(fp_replay_resample, "\n");
-
-        }
-        fclose(fp_replay_resample);
-    }
-}
 
 
 
@@ -3347,6 +3537,9 @@ int main(int argc, char* argv[])
 
     // CSV書き出し関数の単体試験モード
     bool testWriteCSVUnit = false;
+
+    // リサンプリング済みCSVの保存試験を実行する。
+    bool testSaveResampledCSV = false;
 
 for (int i = 1; i < argc; ++i) {
     if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
@@ -3382,6 +3575,12 @@ for (int i = 1; i < argc; ++i) {
     else if (strcmp(argv[i], "--test-write-csv-unit") == 0)
     {
         testWriteCSVUnit = true;
+    }
+
+    // リサンプリング済みCSVの保存試験を指定する。
+    else if (strcmp(argv[i], "--test-save-resampled-csv") == 0)
+    {
+        testSaveResampledCSV = true;
     }
 
 }
@@ -3434,6 +3633,20 @@ if (testWriteCSV)
 if (testWriteCSVUnit)
 {
     return testWriteMotionCSVUnit() ? 0 : 1;
+}
+
+// Touchを初期化せずに、
+// リサンプリング済みCSVの保存と再読み込みを検証する。
+if (testSaveResampledCSV)
+{
+    // 入力ファイルの指定がなければ既定の記録ファイルを使用する。
+    const char* filename =
+        replayFilename != NULL
+        ? replayFilename
+        : FNAME_REC;
+
+    // 試験の成否を終了コードとして返す。
+    return testSaveResampledMotionCSV(filename) ? 0 : 1;
 }
 
 HDErrorInfo error;
