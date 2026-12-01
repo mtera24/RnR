@@ -2667,6 +2667,195 @@ static bool saveResampledMotionCSV(
         overwrite);
 }
 
+// CSV処理中に入力ファイルを保護する。
+// 読み込みは許可するが、書き込み・削除は許可しない。
+class CSVInputFileGuard
+{
+private:
+    HANDLE handle;
+
+public:
+    // 入力ファイルを開き、保護を開始する。
+    explicit CSVInputFileGuard(const char* filename)
+        : handle(CreateFileA(
+            filename,
+            GENERIC_READ,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr))
+    {
+    }
+
+    // オブジェクトの破棄時に保護を解除する。
+    ~CSVInputFileGuard()
+    {
+        if (isValid())
+        {
+            CloseHandle(handle);
+        }
+    }
+
+    // ハンドルが正常に取得できたか確認する。
+    bool isValid() const
+    {
+        return handle != INVALID_HANDLE_VALUE;
+    }
+
+    // ファイルの識別情報を取得する。
+    bool getFileInformation(
+        BY_HANDLE_FILE_INFORMATION& info) const
+    {
+        return isValid() &&
+            GetFileInformationByHandle(
+                handle, &info) != 0;
+    }
+
+    // ハンドルの二重解放を防ぐため、
+    // オブジェクトのコピーを禁止する。
+    CSVInputFileGuard(
+        const CSVInputFileGuard&) = delete;
+
+    CSVInputFileGuard& operator=(
+        const CSVInputFileGuard&) = delete;
+};
+
+// 入力ファイルと出力ファイルが異なることを確認する。
+// 同一ファイルの場合や、安全性を確認できない場合はfalseを返す。
+static bool validateCSVOutputTarget(
+    const CSVInputFileGuard& inputGuard,
+    const char* outputFilename)
+{
+    // 入力ファイルの識別情報を取得する。
+    BY_HANDLE_FILE_INFORMATION inputInfo = {};
+
+    if (!inputGuard.getFileInformation(inputInfo))
+    {
+        fprintf(stderr,
+            "Cannot identify input file.\n");
+
+        return false;
+    }
+
+    // 出力先が既存ファイルの場合、その識別情報を取得する。
+    HANDLE outputHandle = CreateFileA(
+        outputFilename,
+        0,
+        FILE_SHARE_READ |
+        FILE_SHARE_WRITE |
+        FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    if (outputHandle == INVALID_HANDLE_VALUE)
+    {
+        const DWORD errorCode = GetLastError();
+
+        // 出力ファイルがまだ存在しない場合は許可する。
+        if (errorCode == ERROR_FILE_NOT_FOUND)
+        {
+            return true;
+        }
+
+        // その他のエラーでは安全性を確認できないため拒否する。
+        fprintf(stderr,
+            "Cannot identify output file: %s (error=%lu)\n",
+            outputFilename,
+            static_cast<unsigned long>(errorCode));
+
+        return false;
+    }
+
+    BY_HANDLE_FILE_INFORMATION outputInfo = {};
+
+    const bool identified =
+        GetFileInformationByHandle(
+            outputHandle, &outputInfo) != 0;
+
+    CloseHandle(outputHandle);
+
+    if (!identified)
+    {
+        fprintf(stderr,
+            "Cannot obtain output file information.\n");
+
+        return false;
+    }
+
+    // ボリューム番号とファイルインデックスを比較する。
+    const bool sameFile =
+        inputInfo.dwVolumeSerialNumber ==
+        outputInfo.dwVolumeSerialNumber &&
+        inputInfo.nFileIndexHigh ==
+        outputInfo.nFileIndexHigh &&
+        inputInfo.nFileIndexLow ==
+        outputInfo.nFileIndexLow;
+
+    // 入力ファイルへの上書きは無条件で禁止する。
+    if (sameFile)
+    {
+        fprintf(stderr,
+            "Input and output refer to the same file.\n");
+
+        return false;
+    }
+
+    return true;
+}
+
+// 入力CSVを保護しながら、
+// リサンプリングとCSV保存を一括して実行する。
+static bool resampleAndSaveMotionCSV(
+    const char* inputFilename,
+    const char* outputFilename,
+    bool overwrite = false)
+{
+    // 入力ファイルの保護を開始する。
+    CSVInputFileGuard inputGuard(inputFilename);
+
+    if (!inputGuard.isValid())
+    {
+        fprintf(stderr,
+            "Cannot protect input file: %s\n",
+            inputFilename);
+
+        return false;
+    }
+
+    // 入力ファイルへの上書きを禁止する。
+    if (!validateCSVOutputTarget(
+        inputGuard, outputFilename))
+    {
+        return false;
+    }
+
+    // 入力CSVを読み込む。
+    if (!readMotionCSV(inputFilename))
+    {
+        return false;
+    }
+
+    // 運動データをリサンプリングする。
+    if (!resampleReplayData())
+    {
+        return false;
+    }
+
+    // 実機Replayは許可しない。
+    ReplayReady = false;
+
+    // リサンプリング済みCSVを保存する。
+    return saveResampledMotionCSV(
+        outputFilename, overwrite);
+
+    // 関数終了時にinputGuardが破棄され、
+    // 入力ファイルの保護が解除される。
+}
+
+
 // 試験専用の一時ファイルを作成する。
 // 既存のCSVファイルを上書きしないために使用する。
 static bool createCSVTestFile(
@@ -3147,6 +3336,96 @@ catch (const std::bad_alloc&)
     return false;
 }
 
+// 入力ファイル保護クラスの単体試験
+static bool testCSVInputFileGuard()
+{
+    // 試験専用の一時ファイルを確保する。
+    char filename[MAX_PATH] = {};
+
+    if (!createCSVTestFile(filename))
+    {
+        return false;
+    }
+
+    bool result = true;
+
+    // 試験結果を表示・集計する。
+    auto report = [&result](
+        const char* id, bool passed)
+        {
+            fprintf(stderr, "%s: %s\n",
+                id, passed ? "PASS" : "FAIL");
+
+            result = result && passed;
+        };
+
+    // 保護ハンドルの有効範囲
+    {
+        CSVInputFileGuard guard(filename);
+
+        // G01：保護ハンドルの取得
+        report("G01", guard.isValid());
+
+        // G02：読み込みの許可
+        {
+            std::ifstream file(filename);
+            report("G02", file.is_open());
+        }
+
+        // G03：書き込みの拒否
+        HANDLE h = CreateFileA(
+            filename,
+            GENERIC_WRITE,
+            FILE_SHARE_READ,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            nullptr);
+
+        DWORD error = GetLastError();
+
+        report("G03",
+            h == INVALID_HANDLE_VALUE &&
+            error == ERROR_SHARING_VIOLATION);
+
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            CloseHandle(h);
+        }
+
+        // G04：削除の拒否
+        BOOL deleted = DeleteFileA(filename);
+        error = GetLastError();
+
+        report("G04",
+            !deleted &&
+            error == ERROR_SHARING_VIOLATION);
+
+    } // デストラクタによって保護が解除される。
+
+    // G05：保護解除後の書き込み許可
+    HANDLE h = CreateFileA(
+        filename,
+        GENERIC_WRITE,
+        FILE_SHARE_READ,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+
+    report("G05", h != INVALID_HANDLE_VALUE);
+
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(h);
+    }
+
+    // G06：保護解除後の削除許可
+    report("G06", DeleteFileA(filename) != 0);
+
+    return result;
+}
+
 // CSV書き出し関数の単体試験。
 // CSV読み込みおよびTouchの初期化は行わない。
 static bool testWriteMotionCSVUnit()
@@ -3526,6 +3805,19 @@ int main(int argc, char* argv[])
     const char* replayFilename = NULL;
     bool autoPlay = false;
 
+    // リサンプリング・保存モード
+    bool resampleMode = false;
+
+    // 出力CSVファイル名
+    const char* outputFilename = nullptr;
+
+    // 既存出力ファイルへの上書き許可
+    bool overwrite = false;
+
+    // 不正なコマンドライン引数の検出
+    bool invalidArguments = false;
+
+
     // CSV読み込み単体試験モード
     bool testCSV = false;
 
@@ -3541,15 +3833,67 @@ int main(int argc, char* argv[])
     // リサンプリング済みCSVの保存試験を実行する。
     bool testSaveResampledCSV = false;
 
+    // 入力ファイル保護クラスの単体試験モード
+    bool testInputGuard = false;
+
 for (int i = 1; i < argc; ++i) {
-    if (strcmp(argv[i], "--file") == 0 && i + 1 < argc) {
-        replayFilename = argv[++i];
+    // 入力CSVファイル名を取得する。
+    if (strcmp(argv[i], "--file") == 0)
+    {
+        if (i + 1 < argc &&
+            strncmp(argv[i + 1], "--", 2) != 0 &&
+            replayFilename == nullptr)
+        {
+            replayFilename = argv[++i];
+        }
+        else
+        {
+            invalidArguments = true;
+        }
     }
+
+    // リサンプリング・保存モードを指定する。
+    else if (strcmp(argv[i], "--resample") == 0)
+    {
+        resampleMode = true;
+    }
+
+    // 出力CSVファイル名を取得する。
+    else if (strcmp(argv[i], "--output") == 0)
+    {
+        if (i + 1 < argc &&
+            strncmp(argv[i + 1], "--", 2) != 0 &&
+            outputFilename == nullptr)
+        {
+            outputFilename = argv[++i];
+        }
+        else
+        {
+            invalidArguments = true;
+        }
+    }
+
+    // 既存出力ファイルへの上書きを許可する。
+    else if (strcmp(argv[i], "--overwrite") == 0)
+    {
+        overwrite = true;
+    }
+
     else if (strcmp(argv[i], "--play") == 0) {
         autoPlay = true;
     }
-    else if (strcmp(argv[i], "--lang") == 0 && i + 1 < argc) {
-        Language = argv[++i];
+    // 表示言語を取得する。
+    else if (strcmp(argv[i], "--lang") == 0)
+    {
+        if (i + 1 < argc &&
+            strncmp(argv[i + 1], "--", 2) != 0)
+        {
+            Language = argv[++i];
+        }
+        else
+        {
+            invalidArguments = true;
+        }
     }
 
  // --verbose が指定された場合、詳細表示モードを有効にする。
@@ -3583,6 +3927,72 @@ for (int i = 1; i < argc; ++i) {
         testSaveResampledCSV = true;
     }
 
+    // 入力ファイル保護クラスの単体試験を指定する。
+    else if (strcmp(argv[i], "--test-csv-input-guard") == 0)
+    {
+        testInputGuard = true;
+    }
+
+
+    // 未知のコマンドライン引数を検出する。
+    else
+    {
+        fprintf(stderr,
+            "Unknown argument: %s\n", argv[i]);
+
+        invalidArguments = true;
+    }
+
+}
+
+// 不正な引数が指定された場合は処理を開始しない。
+if (invalidArguments)
+{
+    fprintf(stderr, "Invalid command line arguments.\n");
+
+    return 1;
+}
+
+// リサンプリング・保存モードの引数を検査する。
+if (resampleMode)
+{
+    // 入力・出力ファイル名は必須とする。
+    if (replayFilename == nullptr ||
+        outputFilename == nullptr ||
+        replayFilename[0] == '\0' ||
+        outputFilename[0] == '\0')
+    {
+        fprintf(stderr,
+            "--resample requires --file and --output.\n");
+
+        return 1;
+    }
+
+    // 実機操作および試験モードとの併用を禁止する。
+    if (autoPlay ||
+        testCSV ||
+        testResample ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard)
+    {
+        fprintf(stderr,
+            "--resample cannot be combined with play or test modes.\n");
+
+        return 1;
+    }
+}
+else
+{
+    // 保存専用オプションの誤使用を防止する。
+    if (outputFilename != nullptr || overwrite)
+    {
+        fprintf(stderr,
+            "--output and --overwrite require --resample.\n");
+
+        return 1;
+    }
 }
 
 // 言語設定は開発時の確認情報なので、Verboseモードでのみ表示する。
@@ -3647,6 +4057,50 @@ if (testSaveResampledCSV)
 
     // 試験の成否を終了コードとして返す。
     return testSaveResampledMotionCSV(filename) ? 0 : 1;
+}
+
+// Touchを初期化せずに入力ファイル保護を検証する。
+if (testInputGuard)
+{
+    return testCSVInputFileGuard() ? 0 : 1;
+}
+
+// Touchを初期化せずに、
+// リサンプリングとCSV保存を実行する。
+if (resampleMode)
+{
+    const bool result = resampleAndSaveMotionCSV(
+        replayFilename,
+        outputFilename,
+        overwrite);
+
+    // 処理結果を選択言語で通知する。
+    if (result)
+    {
+        if (strcmp(Language, "ja") == 0)
+        {
+            printf("リサンプリング済みCSVを保存しました。\n");
+        }
+        else
+        {
+            printf("Resampled CSV saved successfully.\n");
+        }
+
+        return 0;
+    }
+
+    if (strcmp(Language, "ja") == 0)
+    {
+        fprintf(stderr,
+            "リサンプリングまたはCSV保存に失敗しました。\n");
+    }
+    else
+    {
+        fprintf(stderr,
+            "Resampling or CSV saving failed.\n");
+    }
+
+    return 1;
 }
 
 HDErrorInfo error;
