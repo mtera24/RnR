@@ -2667,6 +2667,68 @@ static bool saveResampledMotionCSV(
         overwrite);
 }
 
+// 記録済み運動データをCSV形式で保存する。
+static bool saveRecordedMotionCSV(
+    const char* filename,
+    bool overwrite = false)
+{
+    // 出力ファイル名を検査する。
+    if (filename == nullptr || filename[0] == '\0')
+    {
+        fprintf(stderr, "Invalid output filename.\n");
+        return false;
+    }
+
+    // 記録データの存在を確認する。
+    if (recordedData.empty())
+    {
+        fprintf(stderr, "Recorded data is empty.\n");
+        return false;
+    }
+
+    try
+    {
+        // 記録データ用のメタデータを生成する。
+        MotionCSVMetadata metadata;
+
+        metadata.format = "RnR";
+        metadata.version = "1.0";
+        metadata.source = "recorded";
+        metadata.created_at = getCurrentDateTimeUTC();
+        metadata.nominal_interval_ms =
+            std::to_string(INTV_REC);
+
+        // 記録データの全10列を使用する。
+        MotionCSVColumns columns;
+
+        columns.time_ms = 0;
+        columns.x_mm = 1;
+        columns.y_mm = 2;
+        columns.z_mm = 3;
+        columns.gimbal1_rad = 4;
+        columns.gimbal2_rad = 5;
+        columns.gimbal3_rad = 6;
+        columns.buttons = 7;
+        columns.audio_freq_hz = 8;
+        columns.audio_amplitude = 9;
+
+        // 共通CSV保存関数を使用する。
+        return writeMotionCSV(
+            filename,
+            recordedData,
+            metadata,
+            columns,
+            overwrite);
+    }
+    catch (...)
+    {
+        fprintf(stderr,
+            "Exception occurred while saving recorded CSV.\n");
+
+        return false;
+    }
+}
+
 // CSV処理中に入力ファイルを保護する。
 // 読み込みは許可するが、書き込み・削除は許可しない。
 class CSVInputFileGuard
@@ -3336,6 +3398,146 @@ catch (const std::bad_alloc&)
     return false;
 }
 
+// Record保存処理をTouchなしで検証する。
+static bool testSaveRecordedMotionCSV()
+{
+    bool result = true;
+
+    // 試験結果を表示・集計する。
+    auto check = [&](const char* name, bool passed)
+        {
+            fprintf(stderr, "%s: %s\n",
+                name, passed ? "PASS" : "FAIL");
+
+            result = result && passed;
+        };
+
+    // 試験専用ファイルを確保する。
+    char filename[MAX_PATH] = {};
+
+    if (!createCSVTestFile(filename))
+    {
+        return false;
+    }
+
+    // RC01：空データの保存拒否
+    recordedData.clear();
+
+    check("RC01 Empty data rejection",
+        !saveRecordedMotionCSV(filename, true));
+
+    // 正常な記録データを3点生成する。
+    recordedData.resize(3);
+
+    for (size_t i = 0; i < recordedData.size(); ++i)
+    {
+        MotionSample& sample = recordedData[i];
+
+        sample.time_ms = i * INTV_REC;
+
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            sample.position[axis] =
+                static_cast<double>(i * 3 + axis);
+
+            sample.gimbalAngles[axis] =
+                0.1 * (i * 3 + axis);
+        }
+    }
+
+    recordedData[1].buttons = 2;
+    recordedData[1].audio_freq_hz = 440.0;
+    recordedData[1].audio_amplitude = 0.1;
+
+    // 比較用に元データを退避する。
+    const std::vector<MotionSample> originalData =
+        recordedData;
+
+    // RC02：既存ファイルへの上書き拒否
+    check("RC02 Overwrite rejection",
+        !saveRecordedMotionCSV(filename));
+
+    // RC03：保存失敗後のデータ保持
+    check("RC03 Data preservation after failure",
+        equalMotionData(originalData, recordedData));
+
+    // RC04：明示的な上書き保存
+    const bool saved =
+        saveRecordedMotionCSV(filename, true);
+
+    check("RC04 Explicit overwrite", saved);
+
+    // RC05：保存CSVの再読み込み
+    const bool loaded =
+        saved && readMotionCSV(filename);
+
+    check("RC05 CSV reload", loaded);
+
+    // RC06：全サンプルの一致
+    check("RC06 Round trip",
+        loaded && equalMotionData(originalData, rawData));
+
+    // RC07：メタデータの確認
+    check("RC07 Metadata",
+        loaded &&
+        rawMetadata.format == "RnR" &&
+        rawMetadata.version == "1.0" &&
+        rawMetadata.source == "recorded" &&
+        !rawMetadata.created_at.empty() &&
+        rawMetadata.nominal_interval_ms ==
+        std::to_string(INTV_REC));
+
+    // RC08：保存成功後のデータ保持
+    check("RC08 Data preservation after success",
+        equalMotionData(originalData, recordedData));
+
+    // RC09：不正な時刻系列の拒否
+    recordedData[1].time_ms = 0;
+
+    check("RC09 Invalid timestamp rejection",
+        !saveRecordedMotionCSV(filename, true));
+
+    // RC10：不正データ保存失敗後のファイル保護
+    check("RC10 Existing CSV preservation",
+        saved &&
+        readMotionCSV(filename) &&
+        equalMotionData(originalData, rawData));
+
+    // RC11：不正な出力先の拒否
+    recordedData = originalData;
+
+    const std::string invalidPath =
+        std::string(filename) + "\\record.csv";
+
+    check("RC11 Invalid output path",
+        !saveRecordedMotionCSV(invalidPath.c_str()));
+
+    // RC12：保存失敗後のデータ保持
+    check("RC12 Data preservation",
+        equalMotionData(originalData, recordedData));
+
+    // RC13：実機再生が許可されていないこと
+    check("RC13 Replay safety", !ReplayReady);
+
+    // 試験終了処理
+    recordedData.clear();
+
+    fprintf(stderr, "Result: %s\n",
+        result ? "PASS" : "FAIL");
+
+    if (result && !VerboseMode)
+    {
+        DeleteFileA(filename);
+    }
+    else
+    {
+        fprintf(stderr, "Output file: %s\n", filename);
+    }
+
+    return result;
+}
+
+
 // 入力ファイル保護クラスの単体試験
 static bool testCSVInputFileGuard()
 {
@@ -3836,6 +4038,10 @@ int main(int argc, char* argv[])
     // 入力ファイル保護クラスの単体試験モード
     bool testInputGuard = false;
 
+    // Record保存処理の単体試験モード
+    bool testSaveRecordedCSV = false;
+
+
 for (int i = 1; i < argc; ++i) {
     // 入力CSVファイル名を取得する。
     if (strcmp(argv[i], "--file") == 0)
@@ -3933,6 +4139,12 @@ for (int i = 1; i < argc; ++i) {
         testInputGuard = true;
     }
 
+    // Record保存処理の単体試験を指定する。
+    else if (strcmp(argv[i], "--test-save-recorded-csv") == 0)
+    {
+        testSaveRecordedCSV = true;
+    }
+
 
     // 未知のコマンドライン引数を検出する。
     else
@@ -3975,7 +4187,8 @@ if (resampleMode)
         testWriteCSV ||
         testWriteCSVUnit ||
         testSaveResampledCSV ||
-        testInputGuard)
+        testInputGuard ||
+        testSaveRecordedCSV)
     {
         fprintf(stderr,
             "--resample cannot be combined with play or test modes.\n");
@@ -4064,6 +4277,13 @@ if (testInputGuard)
 {
     return testCSVInputFileGuard() ? 0 : 1;
 }
+
+// Touchを初期化せずにRecord保存処理を検証する。
+if (testSaveRecordedCSV)
+{
+    return testSaveRecordedMotionCSV() ? 0 : 1;
+}
+
 
 // Touchを初期化せずに、
 // リサンプリングとCSV保存を実行する。
