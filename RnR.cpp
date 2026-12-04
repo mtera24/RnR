@@ -375,12 +375,9 @@ void PrintHelp()
         "GuideAndRecord Help\n"
         "---\n"
         "Touch stylus controls\n"
-        "Button 1: Start recording.\n"
-        "Press Button 1 again during recording to stop.\n"
+        "Recording requires --record --output.\n"
         "\n"
         "Keyboard controls\n"
-        "R: Start recording.\n"
-        "Press any key during recording to stop.\n"
         "L: Load replay data.\n"
         "G: Start guide mode.\n"
         "D: Load recorded data.\n"
@@ -396,12 +393,9 @@ void PrintHelp()
         "GuideAndRecord ヘルプ\n"
         "---\n"
         "Touchスタイラス操作\n"
-        "ボタン1：記録を開始します。\n"
-        "記録中にボタン1を再度押すと終了します。\n"
+        "記録には --record --output の指定が必要です。\n"
         "\n"
         "キーボード操作\n"
-        "R：記録を開始します。\n"
-        "記録中に何かキーを押すと終了します。\n"
         "L：再生データを読み込みます。\n"
         "G：ガイドモードを開始します。\n"
         "D：記録データを読み込みます。\n"
@@ -546,11 +540,7 @@ void RecordDeviceState()
     double lim_rec_time =
         MAX_RECORD_SAMPLES * INTV_REC / 1000.0;
 
-    int i;
-    double end_time;
     DWORD now, time_next;
-
-    FILE* fp_rec_csv = NULL;
 
     DeviceStateStruct state;
 
@@ -617,10 +607,19 @@ void RecordDeviceState()
 
     do
     {
+        // 次の記録予定時刻まで待機する。
+        // 処理遅延時にも前回の記録時刻を再使用しない。
         time_next += INTV_REC;
-        while (now < time_next) { //wait until next time
+
+        do
+        {
             now = timeGetTime();
-        }
+        } while (
+            static_cast<LONG>(now - time_next) < 0 ||
+            static_cast<uint64_t>(now - time_start)
+            <= recordedData.back().time_ms
+            );
+
         hdScheduleSynchronous(GetDeviceStateCallback, &state,
             HD_DEFAULT_SCHEDULER_PRIORITY);
 
@@ -703,48 +702,6 @@ void RecordDeviceState()
 
     fprintf(stderr, "record end.\n");
 
-    // write to file
-    fp_rec_csv = fopen(FNAME_REC, "w");
-
-    if (fp_rec_csv == NULL) {
-        fprintf(stderr, "file open failed! : %s\n", FNAME_REC);
-        exit(1);
-    }
-    else {
-        // RnR CSV形式の識別情報
-        fprintf(fp_rec_csv, "# format=RnR\n");
-        fprintf(fp_rec_csv, "# version=1.0\n");
-        fprintf(fp_rec_csv, "# source=recorded\n");
-
-        // CSV列名（物理量の単位を含む）
-        fprintf(fp_rec_csv,
-            "time_ms,x_mm,y_mm,z_mm,"
-            "gimbal1_rad,gimbal2_rad,gimbal3_rad,"
-            "buttons,audio_freq_hz,audio_amplitude\n");
-
-        // 動的配列に格納された全サンプルを保存する
-        for (const MotionSample& s : recordedData)
-        {
-            fprintf(fp_rec_csv,
-                "%llu,%.17g,%.17g,%.17g,"
-                "%.17g,%.17g,%.17g,"
-                "%u,%.17g,%.17g\n",
-                static_cast<unsigned long long>(s.time_ms),
-                s.position[0],
-                s.position[1],
-                s.position[2],
-                s.gimbalAngles[0],
-                s.gimbalAngles[1],
-                s.gimbalAngles[2],
-                static_cast<unsigned int>(s.buttons),
-                s.audio_freq_hz,
-                s.audio_amplitude);
-        }
-
-        fclose(fp_rec_csv);
-
-    }
-
     // 記録開始から最終サンプルまでの経過時間 [秒]
     // 空のvectorに対するback()の呼び出しを防止する
     double recordedSeconds = 0.0;
@@ -754,16 +711,18 @@ void RecordDeviceState()
         recordedSeconds = recordedData.back().time_ms / 1000.0;
     }
 
-    // NVDAが読み上げやすいように記録結果の要約を表示する
-    if (strcmp(Language, "ja") == 0) {
+    // 記録結果を通知する。保存は呼び出し元で行う。
+    if (strcmp(Language, "ja") == 0)
+    {
         fprintf(stderr,
-            "記録終了。記録時間 %.1f 秒、記録点数 %zu 点。%s に保存しました。\n",
-            recordedSeconds, recordedData.size(), FNAME_REC);
+            "記録終了。記録時間 %.1f 秒、記録点数 %zu 点。\n",
+            recordedSeconds, recordedData.size());
     }
-    else {
+    else
+    {
         fprintf(stderr,
-            "Recording finished. Duration %.1f seconds, %zu samples. Saved to %s.\n",
-            recordedSeconds, recordedData.size(), FNAME_REC);
+            "Recording finished. Duration %.1f seconds, %zu samples.\n",
+            recordedSeconds, recordedData.size());
     }
 }
 
@@ -3990,7 +3949,157 @@ static bool testWriteMotionCSVUnit()
     return result;
 }
 
+// Record開始前に出力先を検査する。
+// ファイルの作成や変更は行わない。
+static bool checkRecordOutputPath(
+    const char* filename,
+    bool overwrite)
+{
+    const DWORD attributes = GetFileAttributesA(filename);
 
+    if (attributes == INVALID_FILE_ATTRIBUTES)
+    {
+        const DWORD errorCode = GetLastError();
+
+        if (errorCode == ERROR_FILE_NOT_FOUND)
+            return true;
+
+        fprintf(stderr,
+            "Cannot access output path. Windows error: %lu\n",
+            static_cast<unsigned long>(errorCode));
+
+        return false;
+    }
+
+    if (attributes & FILE_ATTRIBUTE_DIRECTORY)
+    {
+        fprintf(stderr,
+            "Output path is a directory.\n");
+
+        return false;
+    }
+
+    if (!overwrite)
+    {
+        fprintf(stderr,
+            "Output file already exists. Use --overwrite.\n");
+
+        return false;
+    }
+
+    return true;
+}
+
+// Record専用のメインループ
+static int recordMainLoop(
+    const char* outputFilename,
+    bool overwrite)
+{
+    const bool ja = strcmp(Language, "ja") == 0;
+
+    DeviceStateStruct buttonState = {};
+    HDint previousButtons = 0;
+
+    fprintf(stderr, "%s\n", ja
+        ? "RキーまたはTouchボタン1で記録を開始します。Qキーで終了します。"
+        : "Press R or Touch Button 1 to record. Q to quit.");
+
+    // 記録開始を待つ。
+    while (true)
+    {
+        if (!hdWaitForCompletion(
+            hGravityWell, HD_WAIT_CHECK_STATUS))
+        {
+            fprintf(stderr, "%s\n", ja
+                ? "スケジューラが停止しました。"
+                : "Scheduler stopped.");
+
+            return 1;
+        }
+
+        hdScheduleSynchronous(
+            GetDeviceStateCallback,
+            &buttonState,
+            HD_DEFAULT_SCHEDULER_PRIORITY);
+
+        const HDint currentButtons = buttonState.buttons;
+
+        bool startRecord =
+            (currentButtons & HD_DEVICE_BUTTON_1) &&
+            !(previousButtons & HD_DEVICE_BUTTON_1);
+
+        previousButtons = currentButtons;
+
+        if (_kbhit())
+        {
+            const int key = toupper(getch());
+
+            if (key == 'Q')
+                return 0;
+
+            if (key == 'R')
+                startRecord = true;
+        }
+
+        if (startRecord)
+        {
+            RecordDeviceState();
+            break;
+        }
+
+        Sleep(1);
+    }
+
+    // 記録終了に使用したキーを消費する。
+    while (_kbhit())
+        getch();
+
+    if (recordedData.empty())
+        return 1;
+
+    // 保存失敗時は記録データを保持して再試行する。
+    while (true)
+    {
+        if (saveRecordedMotionCSV(
+            outputFilename, overwrite))
+        {
+            fprintf(stderr, "%s%s\n", ja
+                ? "保存しました："
+                : "Saved to: ",
+                outputFilename);
+
+            return 0;
+        }
+
+        fprintf(stderr, "%s\n", ja
+            ? "保存に失敗しました。Sキーで再保存、Qキーで終了します。"
+            : "Save failed. S to retry, Q to quit.");
+
+        while (true)
+        {
+            const int key = toupper(getch());
+
+            if (key == 'S')
+                break;
+
+            if (key == 'Q')
+            {
+                fprintf(stderr, "%s\n", ja
+                    ? "未保存データを破棄しますか？ Yで破棄、Nで戻ります。"
+                    : "Discard unsaved data? Y: yes, N: no.");
+
+                const int answer = toupper(getch());
+
+                if (answer == 'Y')
+                    return 1;
+
+                fprintf(stderr, "%s\n", ja
+                    ? "Sキーで再保存、Qキーで終了します。"
+                    : "S to retry, Q to quit.");
+            }
+        }
+    }
+}
 
 
 
@@ -4009,6 +4118,9 @@ int main(int argc, char* argv[])
 
     // リサンプリング・保存モード
     bool resampleMode = false;
+
+    // Record専用モード
+    bool recordMode = false;
 
     // 出力CSVファイル名
     const char* outputFilename = nullptr;
@@ -4063,6 +4175,13 @@ for (int i = 1; i < argc; ++i) {
     {
         resampleMode = true;
     }
+
+    // Record専用モードを指定する。
+    else if (strcmp(argv[i], "--record") == 0)
+    {
+        recordMode = true;
+    }
+
 
     // 出力CSVファイル名を取得する。
     else if (strcmp(argv[i], "--output") == 0)
@@ -4165,8 +4284,49 @@ if (invalidArguments)
     return 1;
 }
 
+// Record専用モードの引数を検査する。
+if (recordMode)
+{
+    // 出力ファイル名は必須とする。
+    if (outputFilename == nullptr ||
+        outputFilename[0] == '\0')
+    {
+        fprintf(stderr,
+            "--record requires --output.\n");
+
+        return 1;
+    }
+
+    // 他の処理モードとの併用を禁止する。
+    if (replayFilename != nullptr ||
+        autoPlay ||
+        resampleMode ||
+        testCSV ||
+        testResample ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--record cannot be combined with "
+            "file, play, resample or test modes.\n");
+
+        return 1;
+    }
+
+    // 暫定措置：実機操作経路への接続まで実行を禁止する。
+    if (!checkRecordOutputPath(outputFilename, overwrite))
+        return 1;
+
+    // 実機接続前の暫定停止
+    fprintf(stderr, "Record mode is not yet implemented.\n");
+    return 1;
+
+}
 // リサンプリング・保存モードの引数を検査する。
-if (resampleMode)
+else if (resampleMode)
 {
     // 入力・出力ファイル名は必須とする。
     if (replayFilename == nullptr ||
@@ -4518,31 +4678,24 @@ void mainLoop()
         }
 
 
-        // ボタン1の押下瞬間を検出
+        // 通常モードではRecordを開始しない。
         if ((currentButtons & HD_DEVICE_BUTTON_1) &&
             !(previousButtons & HD_DEVICE_BUTTON_1))
         {
-            printf("Button 1: Record start\n");
-
-            // 記録開始から終了、CSV保存まで実行する。
-            // 終了後はヘルプを自動表示せず、記録結果の通知だけを残す。
-            // ヘルプは必要なときにHキーで呼び出せる。
-            RecordDeviceState();
-
-            // 記録終了後のボタン状態を再取得
-            hdScheduleSynchronous(
-                GetDeviceStateCallback,
-                &buttonState,
-                HD_DEFAULT_SCHEDULER_PRIORITY
-            );
-
-            // 次の押下判定に備える
-            previousButtons = buttonState.buttons;
+            if (strcmp(Language, "ja") == 0)
+            {
+                fprintf(stderr,
+                    "記録には --record --output を指定してください。\n");
+            }
+            else
+            {
+                fprintf(stderr,
+                    "Use --record --output to start recording.\n");
+            }
         }
-        else {
-            // 通常時は今回の状態を次回比較用に保存
-            previousButtons = currentButtons;
-        }
+
+        previousButtons = currentButtons;
+
 
         // ボタン2が押されていて、音声再生が完了していたら
 // 同じ440Hzの音声データを再生する
@@ -4567,7 +4720,18 @@ void mainLoop()
             {
             case 'L': read_resampled_ReplayData(FNAME_REPLAY_RESAMPLE); break;
             case 'G': ReplayDeviceState(); break;
-            case 'R': RecordDeviceState(); break;
+            case 'R':
+                if (strcmp(Language, "ja") == 0)
+                {
+                    fprintf(stderr,
+                        "記録には --record --output を指定してください。\n");
+                }
+                else
+                {
+                    fprintf(stderr,
+                        "Use --record --output to start recording.\n");
+                }
+            break;
             case 'D': read_RecordData(); break;
 
             case 'P': PrintDeviceState(FALSE); break;
