@@ -61,6 +61,7 @@ Touch実機の接続・設定は行っていない。
     C:\dev\RnR\Guide_n_Record_v2_2
 
 GitHubへの認証、clone、コミットの一致を確認した。
+自宅PCからのコミットおよびPushにも成功した（4435122）。
 
 ## 7. ビルド
 
@@ -149,7 +150,6 @@ iconv -f CP932 -t UTF-8 RnR.cpp |
 
 ## 11. 未検証事項
 
-- 自宅PCからのGitHubへのPush
 - Release / x64ビルド
 - 全試験ケースを対象とした回帰試験
 - Touch実機を使用した動作確認
