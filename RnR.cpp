@@ -443,6 +443,40 @@ HDCallbackCode HDCALLBACK GetDeviceStateCallback(void *pUserData)
     return HD_CALLBACK_DONE;
 }
 
+// 記録処理で使用するデバイス状態取得関数。
+// スケジューラの停止や状態取得時のエラーを検出し、
+// 異常なデータが記録されることを防ぐ。
+// 正常取得時はtrue、異常検出時はfalseを返す。
+static bool getRecordDeviceState(DeviceStateStruct& state)
+{
+    // 同期コールバックの実行前に稼働状態を確認する。
+    if (!hdWaitForCompletion(
+        hGravityWell, HD_WAIT_CHECK_STATUS))
+    {
+        return false;
+    }
+
+    hdScheduleSynchronous(
+        GetDeviceStateCallback,
+        &state,
+        HD_DEFAULT_SCHEDULER_PRIORITY
+    );
+
+    // 状態取得時のエラーを確認する。
+    HDErrorInfo error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Error while retrieving device state.");
+        return false;
+    }
+
+    // 状態取得中にスケジューラが停止していないか確認する。
+    return hdWaitForCompletion(
+        hGravityWell, HD_WAIT_CHECK_STATUS) != HD_FALSE;
+}
+
 /*****************************************************************************
  Callback that retrieves state.
 *****************************************************************************/
@@ -495,7 +529,7 @@ void PrintDeviceState(HDboolean bContinuous)
 /*****************************************************************************
  Callback that record state.
 *****************************************************************************/
-void RecordDeviceState()
+bool RecordDeviceState()
 {
 
     // 前回の記録データを消去する
@@ -520,7 +554,7 @@ void RecordDeviceState()
                 "Memory allocation failed. Recording cancelled.\n");
         }
 
-        return;
+        return false;
     }
 
     // ボタン1が一度離されたかを記録する。
@@ -577,8 +611,19 @@ void RecordDeviceState()
     
     now = time_start = timeGetTime();
 
-    hdScheduleSynchronous(GetDeviceStateCallback, &state,
-        HD_DEFAULT_SCHEDULER_PRIORITY);
+    // 状態取得に失敗した場合は記録を中断し、
+    // 正常な記録データとして保存されることを防ぐ。
+    if (!getRecordDeviceState(state))
+    {
+        StopAudio();
+
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "デバイス異常を検出しました。記録を中止します。"
+            : "Device error detected. Recording aborted.");
+
+        return false;
+    }
 
     time_next = now;
 
@@ -620,8 +665,19 @@ void RecordDeviceState()
             <= recordedData.back().time_ms
             );
 
-        hdScheduleSynchronous(GetDeviceStateCallback, &state,
-            HD_DEFAULT_SCHEDULER_PRIORITY);
+        // 状態取得に失敗した場合は記録を中断し、
+        // 正常な記録データとして保存されることを防ぐ。
+        if (!getRecordDeviceState(state))
+        {
+            StopAudio();
+
+            fprintf(stderr, "%s\n",
+                strcmp(Language, "ja") == 0
+                ? "デバイス異常を検出しました。記録を中止します。"
+                : "Device error detected. Recording aborted.");
+
+            return false;
+        }
 
         // 運動・操作状態・音出力情報を同一サンプルとして管理する
         MotionSample sample;
@@ -647,11 +703,18 @@ void RecordDeviceState()
         recordedData.push_back(sample);
 
         // Touchの現在のボタン状態を取得する
-        hdScheduleSynchronous(
-            GetDeviceStateCallback,
-            &buttonState,
-            HD_DEFAULT_SCHEDULER_PRIORITY
-        );
+        // ボタン状態の取得に失敗した場合も記録を中断する。
+        if (!getRecordDeviceState(buttonState))
+        {
+            StopAudio();
+
+            fprintf(stderr, "%s\n",
+                strcmp(Language, "ja") == 0
+                ? "デバイス異常を検出しました。記録を中止します。"
+                : "Device error detected. Recording aborted.");
+
+            return false;
+        }
 
         // ボタン2の現在の押下状態
         bool button2Pressed =
@@ -724,6 +787,7 @@ void RecordDeviceState()
             "Recording finished. Duration %.1f seconds, %zu samples.\n",
             recordedSeconds, recordedData.size());
     }
+    return true;
 }
 
 /*****************************************************************************
@@ -3990,10 +4054,19 @@ static bool checkRecordOutputPath(
     return true;
 }
 
+// 記録処理の終了状態。
+// 正常な記録完了、利用者による中止、異常終了を区別する。
+enum class RecordResult
+{
+    Completed,
+    Cancelled,
+    Failed
+};
+
 // Record専用のメインループ
-static int recordMainLoop(
-    const char* outputFilename,
-    bool overwrite)
+// 記録開始待機と記録のみを担当する。
+// デバイスの解放およびCSV保存は呼び出し元で行う。
+static RecordResult recordMainLoop()
 {
     const bool ja = strcmp(Language, "ja") == 0;
 
@@ -4007,20 +4080,16 @@ static int recordMainLoop(
     // 記録開始を待つ。
     while (true)
     {
-        if (!hdWaitForCompletion(
-            hGravityWell, HD_WAIT_CHECK_STATUS))
+        // 記録開始待機中も、記録中と同じ異常検出処理を使用する。
+        // 状態取得に失敗した場合は記録を開始せず、異常終了する。
+        if (!getRecordDeviceState(buttonState))
         {
             fprintf(stderr, "%s\n", ja
-                ? "スケジューラが停止しました。"
-                : "Scheduler stopped.");
+                ? "デバイス異常を検出しました。記録を中止します。"
+                : "Device error detected. Recording aborted.");
 
-            return 1;
+            return RecordResult::Failed;
         }
-
-        hdScheduleSynchronous(
-            GetDeviceStateCallback,
-            &buttonState,
-            HD_DEFAULT_SCHEDULER_PRIORITY);
 
         const HDint currentButtons = buttonState.buttons;
 
@@ -4035,7 +4104,7 @@ static int recordMainLoop(
             const int key = toupper(getch());
 
             if (key == 'Q')
-                return 0;
+                return RecordResult::Cancelled;
 
             if (key == 'R')
                 startRecord = true;
@@ -4043,7 +4112,9 @@ static int recordMainLoop(
 
         if (startRecord)
         {
-            RecordDeviceState();
+            if (!RecordDeviceState())
+                return RecordResult::Failed;
+
             break;
         }
 
@@ -4054,8 +4125,20 @@ static int recordMainLoop(
     while (_kbhit())
         getch();
 
+    // 空の記録データは正常終了として扱わない。
     if (recordedData.empty())
-        return 1;
+        return RecordResult::Failed;
+
+    return RecordResult::Completed;
+}
+
+// 記録済みデータの保存と再保存を担当する。
+// 必ずデバイス解放後に呼び出すこと。
+static int saveRecordedDataWithRetry(
+    const char* outputFilename,
+    bool overwrite)
+{
+    const bool ja = strcmp(Language, "ja") == 0;
 
     // 保存失敗時は記録データを保持して再試行する。
     while (true)
@@ -4101,7 +4184,24 @@ static int recordMainLoop(
     }
 }
 
+// スケジューラ起動後の共通終了処理。
+// 音声を停止し、Touchと音声デバイスを解放する。
+// RecordモードではCSV保存前に実行する。
+static void releaseDeviceResources(HHD hHD)
+{
+    StopAudio();
 
+    // スケジューラを停止してから
+    // コールバックの登録を解除する。
+    hdStopScheduler();
+    hdUnschedule(hGravityWell);
+
+    // Touchデバイスを解放する。
+    hdDisableDevice(hHD);
+
+    // Windowsの音声出力デバイスを解放する。
+    CloseAudio();
+}
 
  
 
@@ -4316,13 +4416,9 @@ if (recordMode)
         return 1;
     }
 
-    // 暫定措置：実機操作経路への接続まで実行を禁止する。
+    // 記録開始前に出力先の妥当性を確認する。
     if (!checkRecordOutputPath(outputFilename, overwrite))
         return 1;
-
-    // 実機接続前の暫定停止
-    fprintf(stderr, "Record mode is not yet implemented.\n");
-    return 1;
 
 }
 // リサンプリング・保存モードの引数を検査する。
@@ -4362,7 +4458,7 @@ else
     if (outputFilename != nullptr || overwrite)
     {
         fprintf(stderr,
-            "--output and --overwrite require --resample.\n");
+            "--output and --overwrite require --record or --resample.\n");
 
         return 1;
     }
@@ -4489,13 +4585,23 @@ HDErrorInfo error;
        functions. Passing in HD_DEFAULT_DEVICE causes the default device to be 
        initialized. */
     HHD hHD = hdInitDevice(HD_DEFAULT_DEVICE);
-    if (HD_DEVICE_ERROR(error = hdGetError())) 
+
+    if (HD_DEVICE_ERROR(error = hdGetError()))
     {
-        hduPrintError(stderr, &error, "Failed to initialize haptic device");
+        hduPrintError(stderr, &error,
+            "Failed to initialize haptic device");
+
+        // Record専用モードではキー入力を待たず、
+        // 終了コード1で異常終了する。
+        if (recordMode)
+            return 1;
+
+        // 通常モードでは従来の動作を維持する。
         fprintf(stderr, "\nPress any key to quit.\n");
         getch();
         return -1;
     }
+
 
     // 接続デバイスの型番は開発・診断用の情報として扱う。
  // 通常モードでは起動時の読み上げを減らすため表示しない。
@@ -4535,23 +4641,49 @@ HDErrorInfo error;
         // デバイスを解放する
         hdDisableDevice(hHD);
 
-        // プログラムを異常終了する
-        return -1;
+        // Record専用モードの異常終了コードは1に統一する。
+        // 通常モードでは従来の終了コードを維持する。
+        return recordMode ? 1 : -1;
+
     }
-    /* Schedule the main callback that will render forces to the device. */
+    // 力覚制御用のサーボコールバックを登録する。
     hGravityWell = hdScheduleAsynchronous(
-        guideAndRecordCallback, 0, 
+        guideAndRecordCallback, 0,
         HD_MAX_SCHEDULER_PRIORITY);
+
+    // コールバック登録に失敗した場合は、
+    // スケジューラを起動せずデバイスを解放する。
+    error = hdGetError();
+
+    if (hGravityWell == HD_INVALID_HANDLE ||
+        HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to register scheduler callback");
+
+        if (hGravityWell != HD_INVALID_HANDLE)
+        {
+            hdUnschedule(hGravityWell);
+            hGravityWell = HD_INVALID_HANDLE;
+        }
+
+        hdDisableDevice(hHD);
+        return 1;
+    }
 
     hdEnable(HD_FORCE_OUTPUT);
     hdStartScheduler();
 
     /* Check for errors and abort if so. */
+    // スケジューラ起動時に異常が発生した場合は、
+    // デバイスを解放して異常終了する。
     if (HD_DEVICE_ERROR(error = hdGetError()))
     {
-        hduPrintError(stderr, &error, "Failed to start scheduler");
-        fprintf(stderr, "\nPress any key to quit.\n");
-        return -1;
+        hduPrintError(stderr, &error,
+            "Failed to start scheduler");
+
+        releaseDeviceResources(hHD);
+        return 1;
     }
 
     // Windowsの音声出力デバイスを初期化する
@@ -4563,6 +4695,13 @@ HDErrorInfo error;
         }
         else {
             fprintf(stderr, "Failed to initialize audio device.\n");
+        }
+
+        // Record専用モードでは音声初期化失敗時に
+        // デバイスを解放して異常終了する。
+        if (recordMode) {
+            releaseDeviceResources(hHD);
+            return 1;
         }
     }
     else {
@@ -4595,9 +4734,42 @@ HDErrorInfo error;
             else {
                 fprintf(stderr, "Failed to prepare audio data.\n");
             }
+
+            // Record専用モードでは音声データ準備失敗時に
+            // デバイスを解放して異常終了する。
+            if (recordMode) {
+                releaseDeviceResources(hHD);
+                return 1;
+            }
         }
     }
 
+    // Record専用モードの実行。
+    if (recordMode)
+    {
+        const RecordResult result = recordMainLoop();
+
+        // 記録結果にかかわらずデバイスを解放する。
+        // 保存処理や再保存待機中にTouchを稼働させない。
+        releaseDeviceResources(hHD);
+
+        // 記録結果に応じて保存処理または終了処理へ進む。
+        switch (result)
+        {
+        case RecordResult::Completed:
+            return saveRecordedDataWithRetry(
+                outputFilename, overwrite);
+
+        case RecordResult::Cancelled:
+            return 0;
+
+        case RecordResult::Failed:
+            return 1;
+        }
+
+        // 想定外の終了状態は異常終了として扱う。
+        return 1;
+    }
 
     // 起動時にはヘルプ全文を表示せず、呼び出し方法だけを案内する。
     // NVDAによる長い読み上げを避け、必要なときだけHキーで確認できるようにする。
@@ -4620,15 +4792,8 @@ HDErrorInfo error;
         mainLoop();
     }
 
-    /* For cleanup, unschedule callback and stop the scheduler. */
-    hdStopScheduler();
-    hdUnschedule(hGravityWell);
-
-    /* Disable the device. */
-    hdDisableDevice(hHD);
-
-    // 音声デバイスを解放する
-    CloseAudio();
+    // 通常モード終了時のデバイス解放。
+    releaseDeviceResources(hHD);
 
     return 0;
 }
