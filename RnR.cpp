@@ -256,33 +256,51 @@ bool PrepareAudio()
 }
 
 // 音声デバイスと2つのバッファを安全に解放する
-void CloseAudio()
+// 音声停止関数の前方宣言
+bool StopAudio();
+
+bool CloseAudio()
 {
-    // 音声デバイスが開かれていなければ何もしない
-    if (hWaveOut == nullptr) {
-        return;
+    // 未初期化の場合は解放不要として正常終了する。
+    if (hWaveOut == nullptr)
+    {
+        return true;
     }
 
-    // 再生中の音声を停止する
-    waveOutReset(hWaveOut);
+    bool success = true;
 
-    // 2つのバッファをそれぞれ解放する
-    for (int i = 0; i < AUDIO_BUFFER_COUNT; ++i) {
+    // 再生中の音声を停止する。
+    if (!StopAudio())
+    {
+        success = false;
+    }
 
-        // 登録済みのバッファだけを解放する
-        if (waveHeader[i].dwFlags & WHDR_PREPARED) {
-            waveOutUnprepareHeader(
+    // 登録済みの音声バッファを解放する。
+    for (int i = 0; i < AUDIO_BUFFER_COUNT; ++i)
+    {
+        if (waveHeader[i].dwFlags & WHDR_PREPARED)
+        {
+            if (waveOutUnprepareHeader(
                 hWaveOut,
                 &waveHeader[i],
-                sizeof(WAVEHDR)
-            );
+                sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
+            {
+                success = false;
+            }
         }
     }
 
-    // 音声デバイスを閉じる
-    waveOutClose(hWaveOut);
+    // 音声デバイスを閉じる。
+    if (waveOutClose(hWaveOut) != MMSYSERR_NOERROR)
+    {
+        // 解放に失敗した場合はハンドルを保持する。
+        return false;
+    }
 
+    // 正常に閉じられた場合のみハンドルを無効化する。
     hWaveOut = nullptr;
+
+    return success;
 }
 
 
@@ -322,15 +340,18 @@ bool StartAudio()
 }
 
 // 音声再生を停止する
-void StopAudio()
+bool StopAudio()
 {
-    // 音声デバイスが初期化されていなければ何もしない
-    if (hWaveOut == nullptr) {
-        return;
+    // 音声デバイスが未初期化の場合は、
+    // 停止対象が存在しないため正常終了とする。
+    if (hWaveOut == nullptr)
+    {
+        return true;
     }
 
-    // 再生中の音声を停止し、キューを空にする
-    waveOutReset(hWaveOut);
+    // 再生中の音声を停止し、キューを空にする。
+    // 音声停止処理の成否を呼出元へ通知する。
+    return waveOutReset(hWaveOut) == MMSYSERR_NOERROR;
 }
 
 // 再生が完了した音声バッファがあるか確認する
@@ -429,6 +450,69 @@ typedef struct
     HDint buttons;
 } DeviceStateStruct;
 
+// Record専用のデバイス状態共有構造体。
+// 運動・ボタン状態と取得時刻を一体として管理する。
+struct RecordSharedState
+{
+    DeviceStateStruct state = {};
+    DWORD updatedAt = 0;
+    bool valid = false;
+};
+
+// Record専用の共有データ。
+static RecordSharedState recordSharedState;
+
+// 共有データへの同時アクセスを防止する。
+// サーボ側では待機を伴わないロック取得を使用する。
+static SRWLOCK recordStateLock = SRWLOCK_INIT;
+
+// デバイス異常を保持するフラグ。
+// 共有データのロック取得に失敗しても異常を通知できる。
+static volatile LONG recordDeviceFailed = 0;
+
+// Record専用のサーボコールバック。
+// 座標・姿勢・ボタン状態の取得のみを行い、
+// 力覚の計算および出力は一切行わない。
+static HDCallbackCode HDCALLBACK recordStateCallback(void* data)
+{
+    DeviceStateStruct state = {};
+    HHD hHD = hdGetCurrentDevice();
+
+    hdBeginFrame(hHD);
+
+    hdGetDoublev(HD_CURRENT_POSITION, state.position);
+    hdGetDoublev(HD_CURRENT_GIMBAL_ANGLES, state.gimbalAngles);
+    hdGetIntegerv(HD_CURRENT_BUTTONS, &state.buttons);
+
+    hdEndFrame(hHD);
+
+    // フレーム終了後にデバイスエラーを確認する。
+    // 異常時は共有データを更新せず、
+    // メインスレッドへ異常を通知して終了する。
+    HDErrorInfo error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error))
+    {
+        InterlockedExchange(&recordDeviceFailed, 1);
+        return HD_CALLBACK_DONE;
+    }
+
+    // サーボコールバック内ではロック解放を待たない。
+    // 取得できなければ次回の更新機会まで見送る。
+    if (TryAcquireSRWLockExclusive(&recordStateLock))
+    {
+        recordSharedState.state = state;
+        recordSharedState.updatedAt = GetTickCount();
+        recordSharedState.valid = true;
+
+        ReleaseSRWLockExclusive(&recordStateLock);
+    }
+
+    return HD_CALLBACK_CONTINUE;
+}
+
+
+
 /*****************************************************************************
  Callback that retrieves state.
 *****************************************************************************/
@@ -449,32 +533,58 @@ HDCallbackCode HDCALLBACK GetDeviceStateCallback(void *pUserData)
 // 正常取得時はtrue、異常検出時はfalseを返す。
 static bool getRecordDeviceState(DeviceStateStruct& state)
 {
-    // 同期コールバックの実行前に稼働状態を確認する。
-    if (!hdWaitForCompletion(
-        hGravityWell, HD_WAIT_CHECK_STATUS))
+    // 状態更新停止を検出するための暫定上限時間 [ms]。
+    constexpr DWORD timeoutMs = 100;
+
+    const DWORD startedAt = GetTickCount();
+
+    while (true)
     {
-        return false;
+        // サーボコールバックで検出された異常を確認する。
+        if (InterlockedCompareExchange(
+            &recordDeviceFailed, 0, 0) != 0)
+        {
+            return false;
+        }
+
+        RecordSharedState snapshot = {};
+
+        // 共有データを取得する。
+        // メインスレッド側でもロック解放を待たない。
+        if (TryAcquireSRWLockShared(&recordStateLock))
+        {
+            snapshot = recordSharedState;
+
+            ReleaseSRWLockShared(&recordStateLock);
+
+            if (snapshot.valid)
+            {
+                // 古いデータを正常な取得結果として扱わない。
+                if (GetTickCount() - snapshot.updatedAt >= timeoutMs)
+                {
+                    return false;
+                }
+
+                // データ取得中に発生した異常も確認する。
+                if (InterlockedCompareExchange(
+                    &recordDeviceFailed, 0, 0) != 0)
+                {
+                    return false;
+                }
+
+                state = snapshot.state;
+                return true;
+            }
+        }
+
+        // 初回更新やロック取得を無期限に待たない。
+        if (GetTickCount() - startedAt >= timeoutMs)
+        {
+            return false;
+        }
+
+        Sleep(1);
     }
-
-    hdScheduleSynchronous(
-        GetDeviceStateCallback,
-        &state,
-        HD_DEFAULT_SCHEDULER_PRIORITY
-    );
-
-    // 状態取得時のエラーを確認する。
-    HDErrorInfo error = hdGetError();
-
-    if (HD_DEVICE_ERROR(error))
-    {
-        hduPrintError(stderr, &error,
-            "Error while retrieving device state.");
-        return false;
-    }
-
-    // 状態取得中にスケジューラが停止していないか確認する。
-    return hdWaitForCompletion(
-        hGravityWell, HD_WAIT_CHECK_STATUS) != HD_FALSE;
 }
 
 /*****************************************************************************
@@ -597,9 +707,28 @@ bool RecordDeviceState()
 
     // 従来の3秒カウントダウンは維持する。
     // NVDAとの同期問題は、後の段階で別途改善する。
-    for (int i = 3; i > 0; --i) {
+    for (int i = 3; i > 0; --i)
+    {
         fprintf(stderr, "%d\n", i);
-        Sleep(1000);
+
+        const DWORD countdownStartedAt = GetTickCount();
+
+        // カウントダウン中もデバイス状態を監視する。
+        do
+        {
+            if (!getRecordDeviceState(state))
+            {
+                fprintf(stderr, "%s\n",
+                    strcmp(Language, "ja") == 0
+                    ? "デバイス異常を検出しました。記録を中止します。"
+                    : "Device error detected. Recording aborted.");
+
+                return false;
+            }
+
+            Sleep(10);
+
+        } while (GetTickCount() - countdownStartedAt < 1000);
     }
 
     if (strcmp(Language, "ja") == 0) {
@@ -615,7 +744,7 @@ bool RecordDeviceState()
     // 正常な記録データとして保存されることを防ぐ。
     if (!getRecordDeviceState(state))
     {
-        StopAudio();
+        // Touchと音声の解放は呼出元の共通処理で行う。
 
         fprintf(stderr, "%s\n",
             strcmp(Language, "ja") == 0
@@ -669,7 +798,7 @@ bool RecordDeviceState()
         // 正常な記録データとして保存されることを防ぐ。
         if (!getRecordDeviceState(state))
         {
-            StopAudio();
+            // Touchと音声の解放は呼出元の共通処理で行う。
 
             fprintf(stderr, "%s\n",
                 strcmp(Language, "ja") == 0
@@ -706,7 +835,7 @@ bool RecordDeviceState()
         // ボタン状態の取得に失敗した場合も記録を中断する。
         if (!getRecordDeviceState(buttonState))
         {
-            StopAudio();
+            // Touchと音声の解放は呼出元の共通処理で行う。
 
             fprintf(stderr, "%s\n",
                 strcmp(Language, "ja") == 0
@@ -720,22 +849,51 @@ bool RecordDeviceState()
         bool button2Pressed =
             (buttonState.buttons & HD_DEVICE_BUTTON_2) != 0;
 
-        // ボタン2が押された瞬間に音声再生を開始する
-        if (button2Pressed && !previousButton2Pressed) {
-            if (!StartAudio()) {
-                fprintf(stderr, "音声再生の開始に失敗しました。\n");
+        // ボタン2が押された瞬間に音声再生を開始する。
+        if (button2Pressed && !previousButton2Pressed)
+        {
+            if (!StartAudio())
+            {
+                // 音声再生に失敗した場合は記録を中断する。
+                // デバイスと音声の解放は呼出元で行う。
+                fprintf(stderr, "%s\n",
+                    strcmp(Language, "ja") == 0
+                    ? "音声再生の開始に失敗しました。記録を中止します。"
+                    : "Failed to start audio. Recording aborted.");
+
+                return false;
             }
         }
 
-        // ボタン2が離された瞬間に音声を停止する
-        if (!button2Pressed && previousButton2Pressed) {
-            StopAudio();
+        // ボタン2が離された瞬間に音声を停止する。
+        if (!button2Pressed && previousButton2Pressed)
+        {
+            if (!StopAudio())
+            {
+                // 音声停止に失敗した場合は記録を中断する。
+                // リソースの解放は呼出元で行う。
+                fprintf(stderr, "%s\n",
+                    strcmp(Language, "ja") == 0
+                    ? "音声の停止に失敗しました。記録を中止します。"
+                    : "Failed to stop audio. Recording aborted.");
+
+                return false;
+            }
         }
 
-        // ボタン2を押している間、再生済みバッファを補充する
-        if (button2Pressed && IsAudioFinished()) {
-            if (!StartAudio()) {
-                fprintf(stderr, "音声の連続再生に失敗しました。\n");
+        // ボタン2を押している間、再生済みバッファを補充する。
+        if (button2Pressed && IsAudioFinished())
+        {
+            if (!StartAudio())
+            {
+                // 音声の連続再生に失敗した場合も記録を中断する。
+                // デバイスと音声の解放は呼出元で行う。
+                fprintf(stderr, "%s\n",
+                    strcmp(Language, "ja") == 0
+                    ? "音声の連続再生に失敗しました。記録を中止します。"
+                    : "Failed to continue audio. Recording aborted.");
+
+                return false;
             }
         }
 
@@ -760,8 +918,8 @@ bool RecordDeviceState()
     } while (!_kbhit() &&
         recordedData.size() < MAX_RECORD_SAMPLES);
 
-    // Record終了時は、ボタン2の状態にかかわらず音声を停止する
-    StopAudio();
+    // 音声の停止と解放は呼出元の共通処理で行う。
+    // Touchの解放を音声停止よりも優先する。
 
     fprintf(stderr, "record end.\n");
 
@@ -4187,20 +4345,64 @@ static int saveRecordedDataWithRetry(
 // スケジューラ起動後の共通終了処理。
 // 音声を停止し、Touchと音声デバイスを解放する。
 // RecordモードではCSV保存前に実行する。
-static void releaseDeviceResources(HHD hHD)
+static bool releaseDeviceResources(HHD hHD)
 {
-    StopAudio();
+    // Touchの解放処理全体の成否を保持する。
+    bool success = true;
+    // 安全性を優先し、音声処理より先に
+    // Touchのスケジューラを停止する。
+    HDErrorInfo error;
 
-    // スケジューラを停止してから
-    // コールバックの登録を解除する。
     hdStopScheduler();
-    hdUnschedule(hGravityWell);
 
-    // Touchデバイスを解放する。
+    if (HD_DEVICE_ERROR(error = hdGetError()))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to stop scheduler.");
+        success = false;
+    }
+
+    // 有効なコールバックのみ登録解除する。
+    if (hGravityWell != HD_INVALID_HANDLE)
+    {
+        hdUnschedule(hGravityWell);
+
+        if (HD_DEVICE_ERROR(error = hdGetError()))
+        {
+            hduPrintError(stderr, &error,
+                "Failed to unschedule callback.");
+            success = false;
+        }
+        else
+        {
+            hGravityWell = HD_INVALID_HANDLE;
+        }
+    }
+
+    // 途中でエラーが発生しても、
+    // 残りの解放処理を可能な限り実行する。
     hdDisableDevice(hHD);
 
-    // Windowsの音声出力デバイスを解放する。
-    CloseAudio();
+    if (HD_DEVICE_ERROR(error = hdGetError()))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to disable device.");
+        success = false;
+    }
+
+    // Touchの解放処理後に音声を停止・解放する。
+    // 音声停止と音声デバイスの解放を一括して行う。
+    if (!CloseAudio())
+    {
+        success = false;
+
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "音声デバイスの解放に失敗しました。"
+            : "Failed to release the audio device.");
+    }
+
+    return success;
 }
 
  
@@ -4647,9 +4849,24 @@ HDErrorInfo error;
 
     }
     // 力覚制御用のサーボコールバックを登録する。
-    hGravityWell = hdScheduleAsynchronous(
-        guideAndRecordCallback, 0,
-        HD_MAX_SCHEDULER_PRIORITY);
+    if (recordMode)
+    {
+        // スケジューラ起動前に共有状態を初期化する。
+        recordSharedState = RecordSharedState{};
+        InterlockedExchange(&recordDeviceFailed, 0);
+
+        // 力覚出力を行わないRecord専用コールバックを登録する。
+        hGravityWell = hdScheduleAsynchronous(
+            recordStateCallback, 0,
+            HD_MAX_SCHEDULER_PRIORITY);
+    }
+    else
+    {
+        // 通常モードでは従来のコールバックを使用する。
+        hGravityWell = hdScheduleAsynchronous(
+            guideAndRecordCallback, 0,
+            HD_MAX_SCHEDULER_PRIORITY);
+    }
 
     // コールバック登録に失敗した場合は、
     // スケジューラを起動せずデバイスを解放する。
@@ -4671,7 +4888,70 @@ HDErrorInfo error;
         return 1;
     }
 
-    hdEnable(HD_FORCE_OUTPUT);
+    // Record専用モードでは力覚出力を有効化しない。
+    // 通常モードの力覚出力設定は従来どおりとする。
+    if (recordMode)
+    {
+        // Record専用モードでは力覚出力を明示的に無効化する。
+        hdDisable(HD_FORCE_OUTPUT);
+    }
+    else
+    {
+        // 通常モードでは従来どおり力覚出力を有効化する。
+        hdEnable(HD_FORCE_OUTPUT);
+    }
+
+    // 力覚出力の設定に失敗した場合は、
+    // スケジューラを起動せずに終了する。
+    if (HD_DEVICE_ERROR(error = hdGetError()))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to configure force output.");
+
+        hdUnschedule(hGravityWell);
+        hGravityWell = HD_INVALID_HANDLE;
+        hdDisableDevice(hHD);
+
+        return 1;
+    }
+
+    if (recordMode)
+    {
+        // 力覚出力が無効になっていることを確認する。
+        const HDboolean forceEnabled =
+            hdIsEnabled(HD_FORCE_OUTPUT);
+
+        error = hdGetError();
+
+        // 状態取得に失敗した場合も安全側に倒し、
+        // スケジューラを起動せずに終了する。
+        if (HD_DEVICE_ERROR(error) || forceEnabled)
+        {
+            if (HD_DEVICE_ERROR(error))
+            {
+                hduPrintError(stderr, &error,
+                    "Failed to check force output state.");
+            }
+
+            if (strcmp(Language, "ja") == 0)
+            {
+                fprintf(stderr,
+                    "力覚出力の無効化を確認できませんでした。\n");
+            }
+            else
+            {
+                fprintf(stderr,
+                    "Force output could not be confirmed disabled.\n");
+            }
+
+            hdUnschedule(hGravityWell);
+            hGravityWell = HD_INVALID_HANDLE;
+            hdDisableDevice(hHD);
+
+            return 1;
+        }
+    }
+
     hdStartScheduler();
 
     /* Check for errors and abort if so. */
@@ -4749,9 +5029,25 @@ HDErrorInfo error;
     {
         const RecordResult result = recordMainLoop();
 
-        // 記録結果にかかわらずデバイスを解放する。
-        // 保存処理や再保存待機中にTouchを稼働させない。
-        releaseDeviceResources(hHD);
+        // Touchの解放処理に失敗した場合は、
+        // 正常な記録終了として扱わず、CSV保存も行わない。
+        if (!releaseDeviceResources(hHD))
+        {
+            if (strcmp(Language, "ja") == 0)
+            {
+                fprintf(stderr, "デバイスの解放処理に失敗しました。\n");
+                fprintf(stderr,
+                    "記録データを保存せずに終了します。\n");
+            }
+            else
+            {
+                fprintf(stderr, "Failed to release device resources.\n");
+                fprintf(stderr,
+                    "Exiting without saving recorded data.\n");
+            }
+
+            return 1;
+        }
 
         // 記録結果に応じて保存処理または終了処理へ進む。
         switch (result)
@@ -4793,10 +5089,11 @@ HDErrorInfo error;
     }
 
     // 通常モード終了時のデバイス解放。
-    releaseDeviceResources(hHD);
-
-    return 0;
+// Touchの解放処理の成否を終了コードに反映する。
+    return releaseDeviceResources(hHD) ? 0 : 1;
 }
+
+
 /******************************************************************************
  The main loop of execution.  Detects and interprets keypresses.  Monitors and 
  initiates error recovery if necessary.
@@ -5043,13 +5340,29 @@ HDCallbackCode HDCALLBACK guideAndRecordCallback(void *data)
 bool initDemo(void)
 {
     HDErrorInfo error;
-    int calibrationStyle;
+    int calibrationStyle = 0;
 
-    // 現在のキャリブレーション状態を取得する
+    // 現在のキャリブレーション状態を取得する。
     HDenum calibrationStatus = hdCheckCalibration();
 
-    // Touchが対応しているキャリブレーション方式を取得する
+    // 状態取得に失敗した場合は初期化を中止する。
+    if (HD_DEVICE_ERROR(error = hdGetError()))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to check calibration status.");
+        return false;
+    }
+
+    // Touchが対応しているキャリブレーション方式を取得する。
     hdGetIntegerv(HD_CALIBRATION_STYLE, &calibrationStyle);
+
+    // 取得に失敗した場合はキャリブレーションを実行しない。
+    if (HD_DEVICE_ERROR(error = hdGetError()))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to get calibration style.");
+        return false;
+    }
 
     // 対応するキャリブレーション方式は診断用情報として扱う。
     // 通常モードでは表示せず、NVDAによる不要な読み上げを抑える。
@@ -5119,8 +5432,6 @@ bool initDemo(void)
         printf("Calibration\n");
     }
 
-    hdGetIntegerv(HD_CALIBRATION_STYLE, &calibrationStyle);
-
     if (calibrationStyle & HD_CALIBRATION_INKWELL)
     {
         // INKWELL方式では、スタイラスをインクウェルに戻して
@@ -5140,7 +5451,18 @@ bool initDemo(void)
         // 最大30秒間、キャリブレーション状態を確認する。
         for (int i = 0; i < 300; i++)
         {
-            if (hdCheckCalibration() == HD_CALIBRATION_OK)
+            calibrationStatus = hdCheckCalibration();
+
+            // 待機中にデバイス異常が発生した場合は、
+            // キャリブレーションを直ちに中止する。
+            if (HD_DEVICE_ERROR(error = hdGetError()))
+            {
+                hduPrintError(stderr, &error,
+                    "Calibration check failed.");
+                return false;
+            }
+
+            if (calibrationStatus == HD_CALIBRATION_OK)
             {
                 if (strcmp(Language, "ja") == 0) {
                     printf("キャリブレーションが完了しました。\n");
@@ -5181,8 +5503,28 @@ bool initDemo(void)
 
         getch();
 
-        hdUpdateCalibration(calibrationStyle);
-        if (hdCheckCalibration() == HD_CALIBRATION_OK)
+        // ENCODER_RESET方式を明示して実行する。
+        hdUpdateCalibration(HD_CALIBRATION_ENCODER_RESET);
+
+        // キャリブレーション更新時のエラーを確認する。
+        if (HD_DEVICE_ERROR(error = hdGetError()))
+        {
+            hduPrintError(stderr, &error,
+                "Calibration update failed.");
+            return false;
+        }
+
+        calibrationStatus = hdCheckCalibration();
+
+        // 状態取得時のエラーを確認する。
+        if (HD_DEVICE_ERROR(error = hdGetError()))
+        {
+            hduPrintError(stderr, &error,
+                "Calibration check failed.");
+            return false;
+        }
+
+        if (calibrationStatus == HD_CALIBRATION_OK)
         {
             if (strcmp(Language, "ja") == 0) {
                 printf("キャリブレーションが完了しました。\n\n");
@@ -5192,11 +5534,10 @@ bool initDemo(void)
             }
             return 1;
         }
-        if (HD_DEVICE_ERROR(error = hdGetError()))
-        {
-            hduPrintError(stderr, &error, "Reset encoders reset failed.");
-            return 0;           
-        }
     }
+
+    // キャリブレーションの成功を確認できなかった場合は、
+    // 安全のため初期化失敗として扱う。
+    return false;
 }
 /*****************************************************************************/
