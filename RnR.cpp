@@ -1305,6 +1305,12 @@ static bool RawDataReady = false;
 // 実機再生の安全性を保証するものではない。
 static bool ResampledDataReady = false;
 
+// Replay用データの安全性検査および
+// 音声適合性検査が正常に完了したことを示す。
+// 未検査または検査不合格の場合はfalseとする。
+// このフラグ単独では実機再生を許可しない。
+static bool ReplayDataValidated = false;
+
 // メタデータ行をキーと値に分解する。
 // 書式は "# key=value" とする。
 // キーと値の前後にある空白は除去する。
@@ -1679,6 +1685,11 @@ try
 {
     // 古いデータによる誤再生を防止する。
     ReplayReady = false;
+
+    // データ変更前に以前の安全性検査結果を無効化する。
+    // 読み込みに失敗した場合も検査済み状態を残さない。
+    ReplayDataValidated = false;
+
     ResampledDataReady = false;
     RawDataReady = false;
 
@@ -1879,6 +1890,10 @@ catch (const std::bad_alloc&)
     RawDataReady = false;
     ReplayReady = false;
 
+    // データ破棄に伴い、準備状態と検査結果を無効化する。
+    ResampledDataReady = false;
+    ReplayDataValidated = false;
+
     rawData.clear();
     replayData.clear();
 
@@ -2062,6 +2077,12 @@ bool resampleReplayData()
 {
     // 前回の処理結果と再生許可を無効化する。
     ReplayReady = false;
+
+    // リサンプリングによって検査対象データが変化するため、
+    // 以前の安全性検査結果を無効化する。
+    // 処理に失敗した場合も検査済み状態を残さない。
+    ReplayDataValidated = false;
+
     ResampledDataReady = false;
     replayData.clear();
 
@@ -2429,13 +2450,52 @@ bool resampleReplayData()
 // リサンプリングを検証する。
 static bool testResampleCSV(const char* filename)
 {
-    // CSV読み込みと形式検査を行う。
-    const bool readResult = readMotionCSV(filename);
+    // 初期状態では安全性検査が未実施であり、
+    // 実機再生も許可されていないことを確認する。
+    const bool initialState =
+        !ReplayDataValidated && !ReplayReady;
 
-    // CSV読み込みが成功した場合のみ、
-    // リサンプリングを実行する。
+    fprintf(stderr, "Initial Replay state: %s\n",
+        initialState ? "PASS" : "FAIL");
+
+    // 試験専用：以前の検査済み状態を模擬する。
+    // 通常運用ではtrueへの遷移を許可しない。
+    ReplayDataValidated = true;
+
+    // CSV読み込みによる検査結果の無効化を確認する。
+    const bool readResult = readMotionCSV(filename);
+    const bool readInvalidated =
+        !ReplayDataValidated && !ReplayReady;
+
+    fprintf(stderr, "CSV load invalidation: %s\n",
+        readInvalidated ? "PASS" : "FAIL");
+
+    bool resampleResult = false;
+    bool resampleInvalidated = false;
+
+    if (readResult)
+    {
+        // 試験専用：検査済み状態を再度模擬する。
+        ReplayDataValidated = true;
+
+        resampleResult = resampleReplayData();
+
+        resampleInvalidated =
+            !ReplayDataValidated && !ReplayReady;
+
+        fprintf(stderr, "Resampling invalidation: %s\n",
+            resampleInvalidated ? "PASS" : "FAIL");
+    }
+
+    // 試験終了後に模擬状態を残さない。
+    ReplayDataValidated = false;
+
     const bool result =
-        readResult && resampleReplayData();
+        initialState &&
+        readResult &&
+        readInvalidated &&
+        resampleResult &&
+        resampleInvalidated;
 
 
     // 処理結果と各状態フラグを表示する。
@@ -2487,7 +2547,50 @@ static bool testResampleCSV(const char* filename)
         }
     }
 
-    return result;
+    // 異常系試験：CSV読み込み失敗時にも
+    // 以前の検査済み状態が解除されることを確認する。
+    ReplayDataValidated = true;
+
+    const bool readFailed = !readMotionCSV("");
+
+    const bool readFailurePassed =
+        readFailed &&
+        !ReplayDataValidated &&
+        !ReplayReady &&
+        !RawDataReady &&
+        !ResampledDataReady;
+
+    fprintf(stderr, "CSV load failure invalidation: %s\n",
+        readFailurePassed ? "PASS" : "FAIL");
+
+    // 異常系試験：RAWデータ未準備の状態で
+    // リサンプリングを実行する。
+    ReplayDataValidated = true;
+
+    const bool resampleFailed = !resampleReplayData();
+
+    const bool resampleFailurePassed =
+        resampleFailed &&
+        !ReplayDataValidated &&
+        !ReplayReady &&
+        !ResampledDataReady;
+
+    fprintf(stderr, "Resampling failure invalidation: %s\n",
+        resampleFailurePassed ? "PASS" : "FAIL");
+
+    // 試験専用の模擬状態を解除する。
+    ReplayDataValidated = false;
+
+    // 正常系・異常系の試験結果を集計する。
+    const bool allPassed =
+        result &&
+        readFailurePassed &&
+        resampleFailurePassed;
+
+    fprintf(stderr, "All Replay preparation tests: %s\n",
+        allPassed ? "PASS" : "FAIL");
+
+    return allPassed;
 }
 
 // 現在のUTC日時をISO 8601形式で取得する。
