@@ -1085,16 +1085,18 @@ void ReplayDeviceState()
     return;
 }
 
-
 // 共通CSV読み込み関数の前方宣言
 static bool readMotionCSV(const char* filename);
 
-// 指定されたCSVファイルを読み込み、rawDataに格納する。
-// CSV形式の検査結果を戻り値として返す。
-// この段階では実機再生を許可しない。
+// Replay用データ準備・安全性検査関数の前方宣言
+static bool prepareReplayData(const char* filename);
+
+// Replay用データの準備と安全性検査を行う。
+// 必要な検査がすべて合格した場合のみtrueを返す。
+// この関数自体は実機再生を許可しない。
 bool read_resampled_ReplayData(const char* filename)
 {
-    return readMotionCSV(filename);
+    return prepareReplayData(filename);
 }
 
 // 文字列の前後にある空白・タブ・改行文字を除去する。
@@ -2444,6 +2446,158 @@ bool resampleReplayData()
     }
 
     return true;
+}
+
+// Replay用データの準備と安全性検査を統括する。
+// 必要な検査がすべて合格した場合のみtrueを返す。
+// この関数は実機再生の許可を行わない。
+static bool prepareReplayData(const char* filename)
+{
+    // 以前の検査結果と再生許可を無効化する。
+    ReplayDataValidated = false;
+    ReplayReady = false;
+
+    // CSV読み込みと形式検査を行う。
+    if (!readMotionCSV(filename))
+    {
+        return false;
+    }
+
+    // TODO: RAWデータの音声適合性検査。
+
+    // Replay用データを生成する。
+    if (!resampleReplayData())
+    {
+        return false;
+    }
+
+    // TODO: リサンプリング後の軌道安全性検査。
+    // TODO: リサンプリング後の音声適合性検査。
+
+    // 安全性検査が未実装のため、
+    // データ生成に成功しても検査合格とはしない。
+    fprintf(stderr, "%s\n",
+        strcmp(Language, "ja") == 0
+        ? "安全性検査が未実装のため、再生できません。"
+        : "Replay unavailable: safety validation is not implemented.");
+
+    return false;
+}
+
+// Touchを使用せずにReplay準備処理を検証する。
+// 全試験に合格した場合のみtrueを返す。
+static bool testPrepareReplayData()
+{
+    // P01: 正常CSVからのデータ生成。
+    const bool result01 =
+        prepareReplayData("tests/resample/linear_position.csv");
+
+    const bool passed01 =
+        !result01 &&
+        RawDataReady &&
+        ResampledDataReady &&
+        !rawData.empty() &&
+        !replayData.empty() &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P01 Valid CSV: %s\n",
+        passed01 ? "PASS" : "FAIL");
+
+    // P02: CSV読み込み失敗。
+    // 以前の検査済み状態を試験専用に模擬する。
+    ReplayDataValidated = true;
+
+    const bool result02 = prepareReplayData("");
+
+    const bool passed02 =
+        !result02 &&
+        !RawDataReady &&
+        !ResampledDataReady &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P02 CSV load failure: %s\n",
+        passed02 ? "PASS" : "FAIL");
+
+    // P03: CSV読み込み成功後のリサンプリング失敗。
+    ReplayDataValidated = true;
+
+    const bool result03 =
+        prepareReplayData("tests/resample/excessive_samples.csv");
+
+    const bool passed03 =
+        !result03 &&
+        RawDataReady &&
+        !ResampledDataReady &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P03 Resampling failure: %s\n",
+        passed03 ? "PASS" : "FAIL");
+
+    // P04: 正常データ準備後に異常CSVを読み込む。
+    const bool result04a =
+        prepareReplayData("tests/resample/linear_position.csv");
+
+    const bool prepared04 =
+        !result04a &&
+        RawDataReady &&
+        ResampledDataReady &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    ReplayDataValidated = true;
+
+    const bool result04b =
+        prepareReplayData("tests/csv/invalid_version.csv");
+
+    const bool passed04 =
+        prepared04 &&
+        !result04b &&
+        !RawDataReady &&
+        !ResampledDataReady &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P04 Stale state invalidation: %s\n",
+        passed04 ? "PASS" : "FAIL");
+
+    // P05: 既存Replay入口を経由したデータ準備。
+    // 以前の検査済み状態を試験専用に模擬する。
+    ReplayDataValidated = true;
+
+    const bool result05 =
+        read_resampled_ReplayData(
+            "tests/resample/linear_position.csv");
+
+    const bool passed05 =
+        !result05 &&
+        RawDataReady &&
+        ResampledDataReady &&
+        !rawData.empty() &&
+        !replayData.empty() &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P05 Replay entry point: %s\n",
+        passed05 ? "PASS" : "FAIL");
+
+    // 試験専用の模擬状態を残さない。
+    ReplayDataValidated = false;
+    ReplayReady = false;
+
+    const bool allPassed =
+        passed01 &&
+        passed02 &&
+        passed03 &&
+        passed04 &&
+        passed05;
+
+    fprintf(stderr, "All prepareReplayData tests: %s\n",
+        allPassed ? "PASS" : "FAIL");
+
+    return allPassed;
 }
 
 // Touchを使用せずにCSV読み込みと
@@ -4543,6 +4697,9 @@ int main(int argc, char* argv[])
     // Touchを使用しないリサンプリング検証モード。
     bool testResample = false;
 
+    // Touchを使用しないReplay準備処理の単体試験モード。
+    bool testPrepareReplay = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -4642,6 +4799,12 @@ for (int i = 1; i < argc; ++i) {
         testResample = true;
     }
 
+    // Replay準備処理の単体試験を指定する。
+    else if (strcmp(argv[i], "--test-prepare-replay") == 0)
+    {
+        testPrepareReplay = true;
+    }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -4687,6 +4850,32 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// Replay準備試験は独立したオフライン試験とする。
+// 実機操作、保存処理、他の試験との併用を禁止する。
+if (testPrepareReplay)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-prepare-replay cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // Record専用モードの引数を検査する。
@@ -4773,6 +4962,13 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// Replay準備試験はTouchを初期化せずに実行する。
+// 全試験合格時は終了コード0、失敗時は1を返す。
+if (testPrepareReplay)
+{
+    return testPrepareReplayData() ? 0 : 1;
 }
 
 // CSV単体試験モードではTouchを初期化せず、
