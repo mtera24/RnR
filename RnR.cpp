@@ -2523,6 +2523,209 @@ static bool validateReplaySafetyLimits(
     return true;
 }
 
+// RAWデータの時刻・点数に関する事前安全性検査を行う。
+// データおよび安全制限値の変更・自動補正は行わない。
+// 座標・速度・加速度・音声の検査は別途行う。
+static bool validateRawReplayTiming(
+    const std::vector<MotionSample>& data,
+    const ReplaySafetyLimits& limits)
+{
+    // 未設定・不正な安全制限値の使用を拒否する。
+    if (!validateReplaySafetyLimits(limits))
+    {
+        return false;
+    }
+
+    // 点数を検査する。
+    // front()やback()を使用する前に空データも排除する。
+    if (data.size() < 2 ||
+        data.size() > *limits.maxSampleCount)
+    {
+        return false;
+    }
+
+    // 開始時刻と時刻の単調増加を検査する。
+    // CSV形式検査と同じ判定関数を再利用する。
+    const MotionSample* previous = nullptr;
+
+    for (const MotionSample& sample : data)
+    {
+        if (!validateCSVSampleTime(previous, sample))
+        {
+            return false;
+        }
+
+        if (previous != nullptr)
+        {
+            // 単調増加を確認した後に減算することで、
+            // 符号なし整数のアンダーフローを防止する。
+            const uint64_t interval_ms =
+                sample.time_ms - previous->time_ms;
+
+            // RAW専用の追加の最小間隔は設けない。
+            if (interval_ms > *limits.maxRawInterval_ms)
+            {
+                return false;
+            }
+        }
+
+        previous = &sample;
+    }
+
+    // 開始時刻が0msであるため、
+    // 最終サンプルの時刻が記録時間に相当する。
+    const uint64_t duration_ms = data.back().time_ms;
+
+    if (duration_ms == 0 ||
+        duration_ms > *limits.maxDuration_ms)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+// Touchを使用せずにRAWデータの時刻・点数検査を検証する。
+// 試験用制限値は実機用制限値とは独立させる。
+static bool testRawReplayTiming()
+{
+    const ReplaySafetyLimits validLimits{
+        5,
+        30,
+        10,
+        1.0,
+        10.0,
+        100.0
+    };
+
+    size_t passed = 0;
+    size_t failed = 0;
+
+    // 指定された時刻列から試験用データを生成する。
+    const auto makeData = [](
+        const std::vector<uint64_t>& times)
+        {
+            std::vector<MotionSample> data(times.size());
+
+            for (size_t i = 0; i < times.size(); ++i)
+            {
+                data[i].time_ms = times[i];
+            }
+
+            return data;
+        };
+
+    // 期待結果と実際の検査結果を比較する。
+    const auto check = [&](
+        const char* name,
+        const std::vector<uint64_t>& times,
+        const ReplaySafetyLimits& limits,
+        bool expected)
+        {
+            const auto data = makeData(times);
+
+            const bool actual =
+                validateRawReplayTiming(data, limits);
+
+            const bool ok = (actual == expected);
+
+            fprintf(stderr, "R%02zu %s: %s\n",
+                passed + failed + 1,
+                name,
+                ok ? "PASS" : "FAIL");
+
+            if (ok)
+                ++passed;
+            else
+                ++failed;
+        };
+
+    // 正常な不等間隔データ。
+    check("Valid variable intervals",
+        { 0, 3, 8, 15 }, validLimits, true);
+
+    // データ点数と境界値。
+    check("Empty data",
+        {}, validLimits, false);
+
+    check("Single sample",
+        { 0 }, validLimits, false);
+
+    check("Maximum sample count",
+        { 0, 2, 4, 6, 8 }, validLimits, true);
+
+    check("Excessive sample count",
+        { 0, 2, 4, 6, 8, 10 }, validLimits, false);
+
+    // 開始時刻と単調増加。
+    check("Nonzero start time",
+        { 1, 5, 10 }, validLimits, false);
+
+    check("Duplicate timestamp",
+        { 0, 5, 5 }, validLimits, false);
+
+    check("Reversed timestamp",
+        { 0, 8, 3 }, validLimits, false);
+
+    // 記録時間と境界値。
+    check("Duration below limit",
+        { 0, 10, 20, 29 }, validLimits, true);
+
+    check("Maximum duration",
+        { 0, 10, 20, 30 }, validLimits, true);
+
+    check("Excessive duration",
+        { 0, 10, 20, 30, 31 }, validLimits, false);
+
+    // サンプル間隔と境界値。
+    check("Minimum positive interval",
+        { 0, 1 }, validLimits, true);
+
+    check("Maximum RAW interval",
+        { 0, 10 }, validLimits, true);
+
+    check("Excessive RAW interval",
+        { 0, 11 }, validLimits, false);
+
+    // 安全制限値の妥当性。
+    ReplaySafetyLimits limits = validLimits;
+    limits.maxRawInterval_ms.reset();
+
+    check("Unset RAW interval limit",
+        { 0, 5 }, limits, false);
+
+    limits = validLimits;
+    limits.maxDuration_ms = 0;
+
+    check("Invalid duration limit",
+        { 0, 5 }, limits, false);
+
+    check("Unconfigured production limits",
+        { 0, 5 }, REPLAY_SAFETY_LIMITS, false);
+
+    // 符号なし整数型の極端な時刻を検査する。
+    const uint64_t maxTime =
+        (std::numeric_limits<uint64_t>::max)();
+
+    check("Extreme timestamp",
+        { 0, maxTime }, validLimits, false);
+
+    // 最初の間隔を許容する制限値を使用し、
+    // 極端な逆転時刻でも単調増加検査で拒否する。
+    limits = validLimits;
+    limits.maxDuration_ms = maxTime;
+    limits.maxRawInterval_ms = maxTime;
+
+    check("Extreme reversed timestamp",
+        { 0, maxTime, 1 }, limits, false);
+
+    fprintf(stderr,
+        "RAW Replay timing tests: %zu passed, %zu failed\n",
+        passed, failed);
+
+    return failed == 0 && passed == 19;
+}
+
 // Touchを使用せずに安全制限値の妥当性検査を検証する。
 // 試験用の数値は実機の安全性を保証するものではない。
 static bool testReplaySafetyLimits()
@@ -4925,6 +5128,9 @@ int main(int argc, char* argv[])
     // Touchを使用しない安全制限値の単体試験モード。
     bool testSafetyLimits = false;
 
+    // Touchを使用しないRAW時刻・点数検査の単体試験。
+    bool testRawTiming = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -5036,6 +5242,12 @@ for (int i = 1; i < argc; ++i) {
         testSafetyLimits = true;
     }
 
+    // RAW時刻・点数検査の単体試験を指定する。
+    else if (strcmp(argv[i], "--test-raw-replay-timing") == 0)
+    {
+        testRawTiming = true;
+    }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -5081,6 +5293,34 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// RAW時刻・点数検査は独立したオフライン試験とする。
+// 実機操作、保存処理、他の試験との併用を禁止する。
+if (testRawTiming)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-raw-replay-timing cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // 安全制限値の単体試験は独立したオフライン試験とする。
@@ -5220,6 +5460,13 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// RAW時刻・点数検査をTouch初期化前に実行する。
+// 全試験合格時は終了コード0、失敗時は1を返す。
+if (testRawTiming)
+{
+    return testRawReplayTiming() ? 0 : 1;
 }
 
 // 安全制限値の単体試験をTouch初期化前に実行する。
