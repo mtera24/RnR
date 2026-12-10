@@ -2466,6 +2466,210 @@ bool resampleReplayData()
     return true;
 }
 
+// Replay軌道の事前検査に使用する安全制限値の
+// 設定状態および数値の妥当性を検査する。
+// 未設定・不正値を拒否し、自動補正は行わない。
+// 安全可動範囲の検査は本関数の現行実装には含まない。
+static bool validateReplaySafetyLimits(
+    const ReplaySafetyLimits& limits)
+{
+    // 必須項目の未設定を拒否する。
+    if (!limits.maxSampleCount.has_value() ||
+        !limits.maxDuration_ms.has_value() ||
+        !limits.maxRawInterval_ms.has_value() ||
+        !limits.maxStepDistance_mm.has_value() ||
+        !limits.maxSpeed_mm_s.has_value() ||
+        !limits.maxAcceleration_mm_s2.has_value())
+    {
+        return false;
+    }
+
+    // 最大データ点数の妥当性を検査する。
+    // 2点以上かつ既存のメモリ保護上限以下とする。
+    if (*limits.maxSampleCount < 2 ||
+        *limits.maxSampleCount > MAX_RESAMPLED_SAMPLES)
+    {
+        return false;
+    }
+
+    // 時間に関する制限値は正値を要求する。
+    if (*limits.maxDuration_ms == 0 ||
+        *limits.maxRawInterval_ms == 0)
+    {
+        return false;
+    }
+
+    // 隣接点間距離の上限 [mm]
+    if (!std::isfinite(*limits.maxStepDistance_mm) ||
+        *limits.maxStepDistance_mm <= 0.0)
+    {
+        return false;
+    }
+
+    // 移動速度の上限 [mm/s]
+    if (!std::isfinite(*limits.maxSpeed_mm_s) ||
+        *limits.maxSpeed_mm_s <= 0.0)
+    {
+        return false;
+    }
+
+    // 加速度の上限 [mm/s^2]
+    if (!std::isfinite(*limits.maxAcceleration_mm_s2) ||
+        *limits.maxAcceleration_mm_s2 <= 0.0)
+    {
+        return false;
+    }
+
+    return true;
+}
+
+// Touchを使用せずに安全制限値の妥当性検査を検証する。
+// 試験用の数値は実機の安全性を保証するものではない。
+static bool testReplaySafetyLimits()
+{
+    // 単体試験専用の正常値。
+    const ReplaySafetyLimits validLimits{
+        100,
+        1000,
+        10,
+        1.0,
+        10.0,
+        100.0
+    };
+
+    size_t passed = 0;
+    size_t failed = 0;
+
+    // 期待結果と実際の検査結果を比較する。
+    const auto check = [&](
+        const char* name,
+        const ReplaySafetyLimits& limits,
+        bool expected)
+        {
+            const bool actual =
+                validateReplaySafetyLimits(limits);
+
+            const bool ok = (actual == expected);
+
+            fprintf(stderr, "S%02zu %s: %s\n",
+                passed + failed + 1,
+                name,
+                ok ? "PASS" : "FAIL");
+
+            if (ok)
+                ++passed;
+            else
+                ++failed;
+        };
+
+    // 正常値の受理。
+    check("Valid limits", validLimits, true);
+
+    // 各必須項目の未設定を独立して検査する。
+    ReplaySafetyLimits limits = validLimits;
+    limits.maxSampleCount.reset();
+    check("Unset sample count", limits, false);
+
+    limits = validLimits;
+    limits.maxDuration_ms.reset();
+    check("Unset duration", limits, false);
+
+    limits = validLimits;
+    limits.maxRawInterval_ms.reset();
+    check("Unset RAW interval", limits, false);
+
+    limits = validLimits;
+    limits.maxStepDistance_mm.reset();
+    check("Unset step distance", limits, false);
+
+    limits = validLimits;
+    limits.maxSpeed_mm_s.reset();
+    check("Unset speed", limits, false);
+
+    limits = validLimits;
+    limits.maxAcceleration_mm_s2.reset();
+    check("Unset acceleration", limits, false);
+
+    // 最大データ点数の異常値と境界値。
+    limits = validLimits;
+    limits.maxSampleCount = 0;
+    check("Zero sample count", limits, false);
+
+    limits.maxSampleCount = 1;
+    check("One sample count", limits, false);
+
+    limits.maxSampleCount = MAX_RESAMPLED_SAMPLES + 1;
+    check("Excessive sample count", limits, false);
+
+    limits.maxSampleCount = 2;
+    check("Minimum sample count", limits, true);
+
+    limits.maxSampleCount = MAX_RESAMPLED_SAMPLES;
+    check("Maximum sample count", limits, true);
+
+    // 時間制限値の異常値と境界値。
+    limits = validLimits;
+    limits.maxDuration_ms = 0;
+    check("Zero duration", limits, false);
+
+    limits.maxDuration_ms = 1;
+    check("Minimum duration", limits, true);
+
+    limits = validLimits;
+    limits.maxRawInterval_ms = 0;
+    check("Zero RAW interval", limits, false);
+
+    limits.maxRawInterval_ms = 1;
+    check("Minimum RAW interval", limits, true);
+
+    // 浮動小数点型の不正値。
+    const double invalidValues[] = {
+        0.0,
+        -1.0,
+        std::numeric_limits<double>::quiet_NaN(),
+        std::numeric_limits<double>::infinity(),
+        -std::numeric_limits<double>::infinity()
+    };
+
+    const char* invalidNames[] = {
+        "Zero",
+        "Negative",
+        "NaN",
+        "Positive infinity",
+        "Negative infinity"
+    };
+
+    for (size_t i = 0; i < 5; ++i)
+    {
+        std::string name;
+
+        limits = validLimits;
+        limits.maxStepDistance_mm = invalidValues[i];
+        name = std::string(invalidNames[i]) + " step distance";
+        check(name.c_str(), limits, false);
+
+        limits = validLimits;
+        limits.maxSpeed_mm_s = invalidValues[i];
+        name = std::string(invalidNames[i]) + " speed";
+        check(name.c_str(), limits, false);
+
+        limits = validLimits;
+        limits.maxAcceleration_mm_s2 = invalidValues[i];
+        name = std::string(invalidNames[i]) + " acceleration";
+        check(name.c_str(), limits, false);
+    }
+
+    // 実機用制限値が未設定の間は必ず拒否する。
+    check(" Unconfigured production limits",
+        REPLAY_SAFETY_LIMITS, false);
+
+    fprintf(stderr,
+        "Replay safety limits tests: %zu passed, %zu failed\n",
+        passed, failed);
+
+    return failed == 0 && passed == 32;
+}
+
 // Replay用データの準備と安全性検査を統括する。
 // 必要な検査がすべて合格した場合のみtrueを返す。
 // この関数は実機再生の許可を行わない。
@@ -4718,6 +4922,9 @@ int main(int argc, char* argv[])
     // Touchを使用しないReplay準備処理の単体試験モード。
     bool testPrepareReplay = false;
 
+    // Touchを使用しない安全制限値の単体試験モード。
+    bool testSafetyLimits = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -4823,6 +5030,12 @@ for (int i = 1; i < argc; ++i) {
         testPrepareReplay = true;
     }
 
+    // 安全制限値の単体試験を指定する。
+    else if (strcmp(argv[i], "--test-replay-safety-limits") == 0)
+    {
+        testSafetyLimits = true;
+    }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -4868,6 +5081,33 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// 安全制限値の単体試験は独立したオフライン試験とする。
+// 実機操作、保存処理、他の試験との併用を禁止する。
+if (testSafetyLimits)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-safety-limits cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // Replay準備試験は独立したオフライン試験とする。
@@ -4980,6 +5220,13 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// 安全制限値の単体試験をTouch初期化前に実行する。
+// 全試験合格時は終了コード0、失敗時は1を返す。
+if (testSafetyLimits)
+{
+    return testReplaySafetyLimits() ? 0 : 1;
 }
 
 // Replay準備試験はTouchを初期化せずに実行する。
