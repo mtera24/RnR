@@ -35,6 +35,7 @@ Description:
 #include <vector>
 #include <cstdint>
 #include <new>
+#include <optional>
 
 // CSVファイルの読み込み・文字列解析
 #include <fstream>
@@ -81,6 +82,23 @@ struct MotionSample
     double audio_freq_hz = 0.0;
     double audio_amplitude = 0.0;
 };
+
+// Replay軌道データの事前安全性検査に使用する制限値。
+// 未設定の項目はstd::nulloptで管理し、
+// 安全性検査では未設定のままの使用を拒否する。
+struct ReplaySafetyLimits
+{
+    std::optional<size_t> maxSampleCount;
+    std::optional<uint64_t> maxDuration_ms;
+    std::optional<uint64_t> maxRawInterval_ms;
+    std::optional<double> maxStepDistance_mm;
+    std::optional<double> maxSpeed_mm_s;
+    std::optional<double> maxAcceleration_mm_s2;
+};
+
+// 実機用の安全制限値。
+// 設定根拠が確定するまでは全項目を未設定とする。
+static const ReplaySafetyLimits REPLAY_SAFETY_LIMITS{};
 
 // Recordによって取得した実測データ
 static std::vector<MotionSample> recordedData;
