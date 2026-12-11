@@ -3081,6 +3081,324 @@ static bool testReplaySafetyLimits()
     return failed == 0 && passed == 32;
 }
 
+// Replay用データの全XYZ座標が有限値であるか検査する。
+// RAWおよびリサンプリング後のデータに共通して使用する。
+static bool validateReplayPositions(
+    const std::vector<MotionSample>& data)
+{
+    // 空のデータは許可しない。
+    if (data.empty())
+    {
+        return false;
+    }
+
+    // 全サンプルのXYZ座標を検査する。
+    for (const MotionSample& sample : data)
+    {
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            if (!std::isfinite(sample.position[axis]))
+            {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
+// 隣接サンプル間の3次元ユークリッド距離を検査する。
+// 入力データの変更・自動補正は行わない。
+static bool validateReplayStepDistance(
+    const std::vector<MotionSample>& data,
+    const ReplaySafetyLimits& limits)
+{
+    // 未設定または不正な安全制限値を拒否する。
+    if (!validateReplaySafetyLimits(limits))
+    {
+        return false;
+    }
+
+    // 距離検査には最低2サンプルが必要。
+    if (data.size() < 2)
+    {
+        return false;
+    }
+
+    // 距離計算前に全座標の有限性を確認する。
+    if (!validateReplayPositions(data))
+    {
+        return false;
+    }
+
+    const double maxDistance = *limits.maxStepDistance_mm;
+
+    for (size_t i = 1; i < data.size(); ++i)
+    {
+        const double dx =
+            data[i].position[0] - data[i - 1].position[0];
+        const double dy =
+            data[i].position[1] - data[i - 1].position[1];
+        const double dz =
+            data[i].position[2] - data[i - 1].position[2];
+
+        // 座標差の計算で生じたオーバーフローを拒否する。
+        if (!std::isfinite(dx) ||
+            !std::isfinite(dy) ||
+            !std::isfinite(dz))
+        {
+            return false;
+        }
+
+        // 中間計算のオーバーフローを抑制するためhypotを使用。
+        const double distance = std::hypot(dx, dy, dz);
+
+        // 非有限値および上限超過を拒否する。
+        // 上限と等しい距離および距離0は許可する。
+        if (!std::isfinite(distance) ||
+            distance > maxDistance)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Replay用座標・隣接サンプル間距離のオフライン単体試験。
+// Touchの初期化や力覚出力は行わない。
+static bool testReplayGeometry()
+{
+    int passed = 0;
+    int failed = 0;
+
+    // 試験専用の制限値。実機用の安全制限値ではない。
+    const ReplaySafetyLimits limits{
+        100, 1000, 10, 5.0, 100.0, 1000.0
+    };
+
+    const double nan =
+        std::numeric_limits<double>::quiet_NaN();
+
+    const double inf =
+        std::numeric_limits<double>::infinity();
+
+    const double largest =
+        (std::numeric_limits<double>::max)();
+
+    // 指定したXYZ座標を持つ試験用サンプルを生成する。
+    auto point = [](double x, double y, double z)
+        {
+            MotionSample sample{};
+            sample.position[0] = x;
+            sample.position[1] = y;
+            sample.position[2] = z;
+            return sample;
+        };
+
+    // 試験結果を集計する。
+    auto check = [&](const char* name, bool result)
+        {
+            printf("%s: %s\n", name, result ? "PASS" : "FAIL");
+
+            if (result)
+            {
+                ++passed;
+            }
+            else
+            {
+                ++failed;
+            }
+        };
+
+    const auto origin = point(0.0, 0.0, 0.0);
+
+    // 座標の有限性検査。
+    check("G01 Empty positions",
+        !validateReplayPositions({}));
+
+    check("G02 Single finite position",
+        validateReplayPositions({ origin }));
+
+    check("G03 Multiple finite positions",
+        validateReplayPositions({
+            origin, point(1, 2, 3)
+            }));
+
+    check("G04 Largest finite coordinates",
+        validateReplayPositions({
+            point(largest, -largest, largest)
+            }));
+
+    check("G05 X coordinate: NaN",
+        !validateReplayPositions({ point(nan, 0, 0) }));
+
+    check("G06 X coordinate: positive infinity",
+        !validateReplayPositions({ point(inf, 0, 0) }));
+
+    check("G07 X coordinate: negative infinity",
+        !validateReplayPositions({ point(-inf, 0, 0) }));
+
+    check("G08 Y coordinate: NaN",
+        !validateReplayPositions({ point(0, nan, 0) }));
+
+    check("G09 Y coordinate: positive infinity",
+        !validateReplayPositions({ point(0, inf, 0) }));
+
+    check("G10 Y coordinate: negative infinity",
+        !validateReplayPositions({ point(0, -inf, 0) }));
+
+    check("G11 Z coordinate: NaN",
+        !validateReplayPositions({ point(0, 0, nan) }));
+
+    check("G12 Z coordinate: positive infinity",
+        !validateReplayPositions({ point(0, 0, inf) }));
+
+    check("G13 Z coordinate: negative infinity",
+        !validateReplayPositions({ point(0, 0, -inf) }));
+
+    // 隣接サンプル間距離の基本検査。
+    check("G14 Empty distance data",
+        !validateReplayStepDistance({}, limits));
+
+    check("G15 Single distance sample",
+        !validateReplayStepDistance({ origin }, limits));
+
+    check("G16 Repeated position",
+        validateReplayStepDistance({
+            origin, origin
+            }, limits));
+
+    check("G17 Distance below limit",
+        validateReplayStepDistance({
+            origin, point(4, 0, 0)
+            }, limits));
+
+    check("G18 Distance at limit",
+        validateReplayStepDistance({
+            origin, point(5, 0, 0)
+            }, limits));
+
+    check("G19 Distance above limit",
+        !validateReplayStepDistance({
+            origin, point(6, 0, 0)
+            }, limits));
+
+    // 多次元距離と方向の検査。
+    check("G20 Two-dimensional distance at limit",
+        validateReplayStepDistance({
+            origin, point(3, 4, 0)
+            }, limits));
+
+    check("G21 Three-dimensional distance below limit",
+        validateReplayStepDistance({
+            origin, point(2, 2, 1)
+            }, limits));
+
+    check("G22 Three-dimensional distance above limit",
+        !validateReplayStepDistance({
+            origin, point(3, 3, 3)
+            }, limits));
+
+    check("G23 Negative direction",
+        validateReplayStepDistance({
+            origin, point(-5, 0, 0)
+            }, limits));
+
+    // 浮動小数点数の境界値検査。
+    check("G24 Distance just below limit",
+        validateReplayStepDistance({
+            origin,
+            point(std::nextafter(5.0, 0.0), 0, 0)
+            }, limits));
+
+    check("G25 Distance just above limit",
+        !validateReplayStepDistance({
+            origin,
+            point(std::nextafter(5.0, inf), 0, 0)
+            }, limits));
+
+    // 全隣接区間が検査されることを確認する。
+    check("G26 Multiple valid steps",
+        validateReplayStepDistance({
+            origin, point(5, 0, 0), point(10, 0, 0)
+            }, limits));
+
+    check("G27 Invalid later step",
+        !validateReplayStepDistance({
+            origin, point(1, 0, 0), point(7, 0, 0)
+            }, limits));
+
+    check("G28 Nonfinite coordinate in distance data",
+        !validateReplayStepDistance({
+            origin, point(nan, 0, 0)
+            }, limits));
+
+    // オーバーフロー検査専用の制限値。
+    ReplaySafetyLimits wideLimits = limits;
+    wideLimits.maxStepDistance_mm = largest;
+
+    check("G29 Coordinate difference overflow",
+        !validateReplayStepDistance({
+            point(-largest, 0, 0),
+            point(largest, 0, 0)
+            }, wideLimits));
+
+    check("G30 Distance overflow",
+        !validateReplayStepDistance({
+            origin, point(largest, largest, largest)
+            }, wideLimits));
+
+    check("G31 Large finite distance",
+        validateReplayStepDistance({
+            origin, point(1e200, 1e200, 0)
+            }, wideLimits));
+
+    // 不正な安全制限値を拒否することを確認する。
+    ReplaySafetyLimits invalid = limits;
+    invalid.maxStepDistance_mm.reset();
+
+    check("G32 Unset distance limit",
+        !validateReplayStepDistance({
+            origin, origin
+            }, invalid));
+
+    invalid = limits;
+    invalid.maxStepDistance_mm = 0.0;
+
+    check("G33 Zero distance limit",
+        !validateReplayStepDistance({
+            origin, origin
+            }, invalid));
+
+    invalid = limits;
+    invalid.maxStepDistance_mm = nan;
+
+    check("G34 NaN distance limit",
+        !validateReplayStepDistance({
+            origin, origin
+            }, invalid));
+
+    invalid = limits;
+    invalid.maxSpeed_mm_s.reset();
+
+    check("G35 Other safety limit unset",
+        !validateReplayStepDistance({
+            origin, origin
+            }, invalid));
+
+    // 実機用制限値が未設定の場合は必ず拒否する。
+    check("G36 Production limits unset",
+        !validateReplayStepDistance({
+            origin, origin
+            }, REPLAY_SAFETY_LIMITS));
+
+    printf("Replay geometry tests: %d passed, %d failed\n",
+        passed, failed);
+
+    return failed == 0 && passed == 36;
+}
+
 // RAWおよびリサンプリング後の音声適合性を検査する。
 // 初期Replayでは無音と既定の固定音声のみを許容する。
 // データの変更・自動補正は行わない。
@@ -5645,6 +5963,9 @@ int main(int argc, char* argv[])
     // Touchを使用しないReplay音声適合性の単体試験。
     bool testAudio = false;
 
+    // 座標・隣接サンプル間距離のオフライン単体試験モード。
+    bool testGeometry = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -5774,6 +6095,12 @@ for (int i = 1; i < argc; ++i) {
         testAudio = true;
     }
 
+    // 座標・距離検査のオフライン単体試験を指定する。
+    else if (strcmp(argv[i], "--test-replay-geometry") == 0)
+    {
+        testGeometry = true;
+        }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -5819,6 +6146,37 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// 座標・距離検査は他の動作モードやファイル指定と
+// 併用させない。実機操作への移行を防止する。
+if (testGeometry)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testRawTiming ||
+        testResampledTiming ||
+        testAudio ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-geometry cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // Replay音声適合性検査は独立したオフライン試験とする。
@@ -6046,6 +6404,13 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// Touchの初期化前に座標・距離検査を実行し、
+// 試験結果を終了コードとして返す。
+if (testGeometry)
+{
+    return testReplayGeometry() ? 0 : 1;
 }
 
 // Replay音声適合性検査をTouch初期化前に実行する。
