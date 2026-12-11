@@ -3165,6 +3165,364 @@ static bool validateReplayStepDistance(
     return true;
 }
 
+// 隣接サンプル間の速度の大きさを検査する。
+// RAW・リサンプリング済みデータの双方に使用可能。
+// 入力データの変更・自動補正は行わない。
+static bool validateReplaySpeed(
+    const std::vector<MotionSample>& data,
+    const ReplaySafetyLimits& limits)
+{
+    // 未設定または不正な安全制限値を拒否する。
+    if (!validateReplaySafetyLimits(limits))
+    {
+        return false;
+    }
+
+    // 速度検査には最低2サンプルが必要。
+    if (data.size() < 2)
+    {
+        return false;
+    }
+
+    // 全座標の有限性を確認する。
+    if (!validateReplayPositions(data))
+    {
+        return false;
+    }
+
+    // 最初のサンプルの時刻を検査する。
+    if (!validateCSVSampleTime(nullptr, data.front()))
+    {
+        return false;
+    }
+
+    const double maxSpeed = *limits.maxSpeed_mm_s;
+
+    for (size_t i = 1; i < data.size(); ++i)
+    {
+        const MotionSample& previous = data[i - 1];
+        const MotionSample& current = data[i];
+
+        // 時刻の逆転・重複を拒否する。
+        // 符号なし整数の減算より前に検査する。
+        if (!validateCSVSampleTime(&previous, current))
+        {
+            return false;
+        }
+
+        const uint64_t dt_ms =
+            current.time_ms - previous.time_ms;
+
+        // 実際の時間差を秒単位に変換する。
+        const double dt_s =
+            static_cast<double>(dt_ms) / 1000.0;
+
+        if (!std::isfinite(dt_s) || dt_s <= 0.0)
+        {
+            return false;
+        }
+
+        const double dx =
+            current.position[0] - previous.position[0];
+        const double dy =
+            current.position[1] - previous.position[1];
+        const double dz =
+            current.position[2] - previous.position[2];
+
+        // 座標差の演算オーバーフローを拒否する。
+        if (!std::isfinite(dx) ||
+            !std::isfinite(dy) ||
+            !std::isfinite(dz))
+        {
+            return false;
+        }
+
+        // XYZ各方向の速度成分をmm/s単位で求める。
+        const double vx = dx / dt_s;
+        const double vy = dy / dt_s;
+        const double vz = dz / dt_s;
+
+        // 速度成分の非有限値を拒否する。
+        if (!std::isfinite(vx) ||
+            !std::isfinite(vy) ||
+            !std::isfinite(vz))
+        {
+            return false;
+        }
+
+        // 速度ベクトルの大きさを求める。
+        const double speed = std::hypot(vx, vy, vz);
+
+        // 非有限値および速度上限超過を拒否する。
+        // 静止状態と上限一致は許可する。
+        if (!std::isfinite(speed) ||
+            speed > maxSpeed)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+// Replay用速度検査のオフライン単体試験。
+// Touchの初期化や力覚出力は行わない。
+static bool testReplaySpeed()
+{
+    // 試験専用の制限値。実機には使用しない。
+    const ReplaySafetyLimits limits{
+        100, 1000, 10, 5.0, 100.0, 1000.0
+    };
+
+    const double nan =
+        std::numeric_limits<double>::quiet_NaN();
+
+    const double inf =
+        std::numeric_limits<double>::infinity();
+
+    const double largest =
+        (std::numeric_limits<double>::max)();
+
+    int passed = 0;
+    int failed = 0;
+
+    // 試験用サンプルを生成する。
+    const auto point = [](
+        uint64_t time_ms,
+        double x,
+        double y = 0.0,
+        double z = 0.0)
+        {
+            MotionSample sample{};
+            sample.time_ms = time_ms;
+            sample.position[0] = x;
+            sample.position[1] = y;
+            sample.position[2] = z;
+            return sample;
+        };
+
+    // 実際の検査結果と期待値を比較する。
+    const auto check = [&](
+        const char* name,
+        bool actual,
+        bool expected)
+        {
+            const bool ok = actual == expected;
+
+            printf("%s: %s\n",
+                name, ok ? "PASS" : "FAIL");
+
+            if (ok)
+            {
+                ++passed;
+            }
+            else
+            {
+                ++failed;
+            }
+        };
+
+    // 基本動作。
+    check("V01 Empty",
+        validateReplaySpeed({}, limits), false);
+
+    check("V02 Single sample",
+        validateReplaySpeed({
+            point(0, 0)
+            }, limits), false);
+
+    check("V03 Stationary",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0)
+            }, limits), true);
+
+    check("V04 Below speed limit",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0.5)
+            }, limits), true);
+
+    check("V05 At speed limit",
+        validateReplaySpeed({
+            point(0, 0), point(10, 1)
+            }, limits), true);
+
+    check("V06 Above speed limit",
+        validateReplaySpeed({
+            point(0, 0), point(10, 2)
+            }, limits), false);
+
+    // 多次元の速度ベクトル。
+    check("V07 Two-dimensional boundary",
+        validateReplaySpeed({
+            point(0, 0), point(50, 3, 4)
+            }, limits), true);
+
+    check("V08 Three-dimensional boundary",
+        validateReplaySpeed({
+            point(0, 0), point(30, 2, 2, 1)
+            }, limits), true);
+
+    check("V09 Three-dimensional excessive",
+        validateReplaySpeed({
+            point(0, 0), point(10, 1, 1, 1)
+            }, limits), false);
+
+    check("V10 Negative direction",
+        validateReplaySpeed({
+            point(0, 0), point(10, -1)
+            }, limits), true);
+
+    // 時間間隔の影響。
+    check("V11 Short interval",
+        validateReplaySpeed({
+            point(0, 0), point(1, 1)
+            }, limits), false);
+
+    check("V12 Long interval",
+        validateReplaySpeed({
+            point(0, 0), point(100, 1)
+            }, limits), true);
+
+    check("V13 Unequal intervals",
+        validateReplaySpeed({
+            point(0, 0),
+            point(10, 0.5),
+            point(30, 1.5)
+            }, limits), true);
+
+    check("V14 Excessive later interval",
+        validateReplaySpeed({
+            point(0, 0),
+            point(10, 0.5),
+            point(11, 1.5)
+            }, limits), false);
+
+    // 不正な時刻。
+    check("V15 Nonzero initial time",
+        validateReplaySpeed({
+            point(1, 0), point(11, 1)
+            }, limits), false);
+
+    check("V16 Duplicate timestamp",
+        validateReplaySpeed({
+            point(0, 0), point(0, 0)
+            }, limits), false);
+
+    check("V17 Reversed timestamp",
+        validateReplaySpeed({
+            point(0, 0),
+            point(10, 0),
+            point(9, 0)
+            }, limits), false);
+
+    // 不正な座標。
+    check("V18 NaN coordinate",
+        validateReplaySpeed({
+            point(0, 0), point(10, nan)
+            }, limits), false);
+
+    check("V19 Positive infinity",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0, inf)
+            }, limits), false);
+
+    check("V20 Negative infinity",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0, 0, -inf)
+            }, limits), false);
+
+    // 演算オーバーフロー。
+    check("V21 Coordinate difference overflow",
+        validateReplaySpeed({
+            point(0, -largest),
+            point(10, largest)
+            }, limits), false);
+
+    check("V22 Velocity component overflow",
+        validateReplaySpeed({
+            point(0, 0), point(1, largest)
+            }, limits), false);
+
+    check("V23 Velocity norm overflow",
+        validateReplaySpeed({
+            point(0, 0),
+            point(1000, largest, largest, largest)
+            }, limits), false);
+
+    // 不必要な中間演算オーバーフローを回避できるか。
+    ReplaySafetyLimits wideLimits = limits;
+    wideLimits.maxSpeed_mm_s = largest;
+
+    check("V24 Large finite velocity",
+        validateReplaySpeed({
+            point(0, 0),
+            point(1000, 1.0e200, 1.0e200)
+            }, wideLimits), true);
+
+    // 距離検査とは独立していること。
+    check("V25 Distance limit independence",
+        validateReplaySpeed({
+            point(0, 0), point(1000, 10)
+            }, limits), true);
+
+    // 浮動小数点数の境界。
+    check("V26 Immediately below limit",
+        validateReplaySpeed({
+            point(0, 0),
+            point(1000, std::nextafter(100.0, 0.0))
+            }, limits), true);
+
+    check("V27 Immediately above limit",
+        validateReplaySpeed({
+            point(0, 0),
+            point(1000, std::nextafter(100.0, inf))
+            }, limits), false);
+
+    // 不正な安全制限値。
+    ReplaySafetyLimits invalidLimits = limits;
+    invalidLimits.maxSpeed_mm_s.reset();
+
+    check("V28 Unset speed limit",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0)
+            }, invalidLimits), false);
+
+    invalidLimits = limits;
+    invalidLimits.maxSpeed_mm_s = 0.0;
+
+    check("V29 Zero speed limit",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0)
+            }, invalidLimits), false);
+
+    invalidLimits = limits;
+    invalidLimits.maxSpeed_mm_s = nan;
+
+    check("V30 NaN speed limit",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0)
+            }, invalidLimits), false);
+
+    invalidLimits = limits;
+    invalidLimits.maxAcceleration_mm_s2.reset();
+
+    check("V31 Other limit unset",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0)
+            }, invalidLimits), false);
+
+    check("V32 Production limits unset",
+        validateReplaySpeed({
+            point(0, 0), point(10, 0)
+            }, REPLAY_SAFETY_LIMITS), false);
+
+    printf(
+        "Replay speed tests: %d passed, %d failed\n",
+        passed, failed);
+
+    return failed == 0 && passed == 32;
+}
+
 // Replay用座標・隣接サンプル間距離のオフライン単体試験。
 // Touchの初期化や力覚出力は行わない。
 static bool testReplayGeometry()
@@ -5966,6 +6324,9 @@ int main(int argc, char* argv[])
     // 座標・隣接サンプル間距離のオフライン単体試験モード。
     bool testGeometry = false;
 
+    // Replay速度検査のオフライン単体試験を実行する。
+    bool testSpeed = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -6101,6 +6462,12 @@ for (int i = 1; i < argc; ++i) {
         testGeometry = true;
         }
 
+     // Replay速度検査のオフライン単体試験を指定する。
+    else if (strcmp(argv[i], "--test-replay-speed") == 0)
+    {
+        testSpeed = true;
+        }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -6146,6 +6513,38 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// Replay速度検査は他の動作モードやファイル指定と
+// 併用できない。言語指定・Verbose指定は許可する。
+if (testSpeed)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testRawTiming ||
+        testResampledTiming ||
+        testAudio ||
+        testGeometry ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-speed cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // 座標・距離検査は他の動作モードやファイル指定と
@@ -6404,6 +6803,13 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// Touchを初期化する前に速度検査の単体試験を実行し、
+// 試験結果を終了コードとして返す。
+if (testSpeed)
+{
+    return testReplaySpeed() ? 0 : 1;
 }
 
 // Touchの初期化前に座標・距離検査を実行し、
