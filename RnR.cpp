@@ -3081,6 +3081,305 @@ static bool testReplaySafetyLimits()
     return failed == 0 && passed == 32;
 }
 
+// RAWおよびリサンプリング後の音声適合性を検査する。
+// 初期Replayでは無音と既定の固定音声のみを許容する。
+// データの変更・自動補正は行わない。
+static bool validateReplayAudio(
+    const std::vector<MotionSample>& data,
+    const MotionCSVMetadata& metadata,
+    const MotionCSVColumns& columns)
+{
+    constexpr double supportedFrequency = 440.0;
+    constexpr double supportedAmplitude = 3000.0 / 32767.0;
+
+    if (data.empty())
+    {
+        return false;
+    }
+
+    const bool hasFrequency = columns.audio_freq_hz >= 0;
+    const bool hasAmplitude = columns.audio_amplitude >= 0;
+
+    // 音声情報が存在する場合はゼロ次ホールドに限定する。
+    if (hasFrequency || hasAmplitude)
+    {
+        if (metadata.interpolation_audio_freq != "hold" ||
+            metadata.interpolation_audio_amplitude != "hold")
+        {
+            return false;
+        }
+    }
+
+    for (const MotionSample& sample : data)
+    {
+        const double frequency = sample.audio_freq_hz;
+        const double amplitude = sample.audio_amplitude;
+
+        // NaN・無限大を拒否する。
+        if (!std::isfinite(frequency) ||
+            !std::isfinite(amplitude))
+        {
+            return false;
+        }
+
+        // 省略された列の値は0でなければならない。
+        if ((!hasFrequency && frequency != 0.0) ||
+            (!hasAmplitude && amplitude != 0.0))
+        {
+            return false;
+        }
+
+        // 無音状態。
+        if (frequency == 0.0 && amplitude == 0.0)
+        {
+            continue;
+        }
+
+        // 既定の固定音声。
+        // CSV保存時にdoubleの復元精度を確保しているため、
+        // 許容誤差を設けず完全一致で比較する。
+        if (frequency == supportedFrequency &&
+            amplitude == supportedAmplitude)
+        {
+            continue;
+        }
+
+        // 現行Replayが対応していない音声状態を拒否する。
+        return false;
+    }
+
+    return true;
+}
+
+// Replay音声適合性検査のオフライン単体試験。
+// Touchおよび音声出力デバイスは使用しない。
+static bool testReplayAudio()
+{
+    constexpr double amplitude = 3000.0 / 32767.0;
+
+    const double nan =
+        std::numeric_limits<double>::quiet_NaN();
+
+    const double inf =
+        std::numeric_limits<double>::infinity();
+
+    const MotionCSVMetadata metadata{};
+
+    MotionCSVColumns bothColumns{};
+    bothColumns.audio_freq_hz = 4;
+    bothColumns.audio_amplitude = 5;
+
+    MotionCSVColumns frequencyOnly = bothColumns;
+    frequencyOnly.audio_amplitude = -1;
+
+    MotionCSVColumns amplitudeOnly = bothColumns;
+    amplitudeOnly.audio_freq_hz = -1;
+
+    const MotionCSVColumns noColumns{};
+
+    MotionCSVMetadata linearFrequency = metadata;
+    linearFrequency.interpolation_audio_freq = "linear";
+
+    MotionCSVMetadata linearAmplitude = metadata;
+    linearAmplitude.interpolation_audio_amplitude = "linear";
+
+    MotionCSVMetadata invalidMetadata = metadata;
+    invalidMetadata.interpolation_audio_freq = "unknown";
+
+    // 試験用サンプルを生成する。
+    auto makeSample = [](double f, double a)
+        {
+            MotionSample sample{};
+            sample.audio_freq_hz = f;
+            sample.audio_amplitude = a;
+            return sample;
+        };
+
+    const MotionSample silence = makeSample(0.0, 0.0);
+    const MotionSample tone = makeSample(440.0, amplitude);
+
+    size_t passed = 0;
+    size_t failed = 0;
+
+    // 検査結果と期待値を比較する。
+    auto check = [&](
+        const char* name,
+        const std::vector<MotionSample>& data,
+        const MotionCSVMetadata& md,
+        const MotionCSVColumns& columns,
+        bool expected)
+        {
+            const bool result =
+                validateReplayAudio(data, md, columns);
+
+            const bool ok = result == expected;
+
+            fprintf(stderr, "A%02zu %s: %s\n",
+                passed + failed + 1,
+                name,
+                ok ? "PASS" : "FAIL");
+
+            if (ok)
+                ++passed;
+            else
+                ++failed;
+        };
+
+    // 正常系。
+    check("Silence", { silence },
+        metadata, bothColumns, true);
+
+    check("Fixed tone", { tone },
+        metadata, bothColumns, true);
+
+    check("Audio transitions", { silence, tone, silence },
+        metadata, bothColumns, true);
+
+    // 空データ。
+    check("Empty data", {},
+        metadata, bothColumns, false);
+
+    // 非対応の音声状態。
+    check("Frequency without amplitude",
+        { makeSample(440.0, 0.0) },
+        metadata, bothColumns, false);
+
+    check("Amplitude without frequency",
+        { makeSample(0.0, amplitude) },
+        metadata, bothColumns, false);
+
+    check("Unsupported frequency",
+        { makeSample(441.0, amplitude) },
+        metadata, bothColumns, false);
+
+    check("Unsupported amplitude",
+        { makeSample(440.0, 0.1) },
+        metadata, bothColumns, false);
+
+    check("Rounded amplitude",
+        { makeSample(440.0, 0.09156) },
+        metadata, bothColumns, false);
+
+    check("Negative frequency",
+        { makeSample(-440.0, amplitude) },
+        metadata, bothColumns, false);
+
+    check("Negative amplitude",
+        { makeSample(440.0, -amplitude) },
+        metadata, bothColumns, false);
+
+    check("Excessive amplitude",
+        { makeSample(440.0, 1.1) },
+        metadata, bothColumns, false);
+
+    // 非有限値。
+    check("NaN frequency",
+        { makeSample(nan, amplitude) },
+        metadata, bothColumns, false);
+
+    check("NaN amplitude",
+        { makeSample(440.0, nan) },
+        metadata, bothColumns, false);
+
+    check("Positive infinite frequency",
+        { makeSample(inf, amplitude) },
+        metadata, bothColumns, false);
+
+    check("Negative infinite frequency",
+        { makeSample(-inf, amplitude) },
+        metadata, bothColumns, false);
+
+    check("Positive infinite amplitude",
+        { makeSample(440.0, inf) },
+        metadata, bothColumns, false);
+
+    check("Negative infinite amplitude",
+        { makeSample(440.0, -inf) },
+        metadata, bothColumns, false);
+
+    // 音声列の省略。
+    check("Both columns absent", { silence },
+        metadata, noColumns, true);
+
+    check("Frequency column only", { silence },
+        metadata, frequencyOnly, true);
+
+    check("Amplitude column only", { silence },
+        metadata, amplitudeOnly, true);
+
+    check("Unexpected frequency in absent column",
+        { tone }, metadata, amplitudeOnly, false);
+
+    check("Unexpected amplitude in absent column",
+        { tone }, metadata, frequencyOnly, false);
+
+    check("Unexpected tone without columns",
+        { tone }, metadata, noColumns, false);
+
+    check("Nonzero frequency with amplitude omitted",
+        { makeSample(440.0, 0.0) },
+        metadata, frequencyOnly, false);
+
+    check("Nonzero amplitude with frequency omitted",
+        { makeSample(0.0, amplitude) },
+        metadata, amplitudeOnly, false);
+
+    // 補間方式。
+    check("Linear frequency interpolation", { tone },
+        linearFrequency, bothColumns, false);
+
+    check("Linear amplitude interpolation", { tone },
+        linearAmplitude, bothColumns, false);
+
+    check("Linear interpolation with silence", { silence },
+        linearFrequency, bothColumns, false);
+
+    check("Linear interpolation without audio columns",
+        { silence }, linearFrequency, noColumns, true);
+
+    check("Unsupported interpolation", { tone },
+        invalidMetadata, bothColumns, false);
+
+    // ボタン状態と音声状態の独立性。
+    MotionSample silentButtonPressed = silence;
+    silentButtonPressed.buttons = 2;
+
+    check("Silence with button pressed",
+        { silentButtonPressed },
+        metadata, bothColumns, true);
+
+    MotionSample toneButtonReleased = tone;
+    toneButtonReleased.buttons = 0;
+
+    check("Tone with button released",
+        { toneButtonReleased },
+        metadata, bothColumns, true);
+
+    // 後続サンプルの異常も拒否する。
+    check("Invalid later sample",
+        { silence, tone, makeSample(441.0, amplitude) },
+        metadata, bothColumns, false);
+
+    // 完全一致比較の境界。
+    check("Adjacent floating-point amplitude",
+        { makeSample(440.0, std::nextafter(amplitude, inf)) },
+        metadata, bothColumns, false);
+
+    check("Adjacent floating-point frequency",
+        { makeSample(std::nextafter(440.0, inf), amplitude) },
+        metadata, bothColumns, false);
+
+    check("Negative zero",
+        { makeSample(-0.0, -0.0) },
+        metadata, bothColumns, true);
+
+    fprintf(stderr,
+        "Replay audio tests: %zu passed, %zu failed\n",
+        passed, failed);
+
+    return failed == 0 && passed == 37;
+}
+
 // Replay用データの準備と安全性検査を統括する。
 // 必要な検査がすべて合格した場合のみtrueを返す。
 // この関数は実機再生の許可を行わない。
@@ -5343,6 +5642,9 @@ int main(int argc, char* argv[])
     // 時刻・点数検査の単体試験。
     bool testResampledTiming = false;
 
+    // Touchを使用しないReplay音声適合性の単体試験。
+    bool testAudio = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -5466,6 +5768,12 @@ for (int i = 1; i < argc; ++i) {
         testResampledTiming = true;
     }
 
+    // Replay音声適合性の単体試験を指定する。
+    else if (strcmp(argv[i], "--test-replay-audio") == 0)
+    {
+        testAudio = true;
+    }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -5511,6 +5819,36 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// Replay音声適合性検査は独立したオフライン試験とする。
+// 実機操作、保存処理、他の試験との併用を禁止する。
+if (testAudio)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testRawTiming ||
+        testResampledTiming ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-audio cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // リサンプリング後の時刻・点数検査は
@@ -5710,8 +6048,13 @@ if (VerboseMode) {
     printf("Language: %s\n", Language);
 }
 
-// RAW時刻・点数検査をTouch初期化前に実行する。
+// Replay音声適合性検査をTouch初期化前に実行する。
 // 全試験合格時は終了コード0、失敗時は1を返す。
+if (testAudio)
+{
+    return testReplayAudio() ? 0 : 1;
+}
+
 // リサンプリング後の時刻・点数検査を
 // Touch初期化前に実行する。
 // 全試験合格時は終了コード0、失敗時は1を返す。
@@ -5720,6 +6063,8 @@ if (testResampledTiming)
     return testResampledReplayTiming() ? 0 : 1;
 }
 
+// RAW時刻・点数検査をTouch初期化前に実行する。
+// 全試験合格時は終了コード0、失敗時は1を返す。
 if (testRawTiming)
 {
     return testRawReplayTiming() ? 0 : 1;
