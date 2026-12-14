@@ -3122,6 +3122,66 @@ static bool testReplaySafetyLimits()
         check(name.c_str(), limits, false);
     }
 
+    // 安全可動範囲の未設定を拒否する。
+    limits = validLimits;
+    limits.workspace.reset();
+    check("Unset workspace", limits, false);
+
+    // 各軸の上下限を独立して検査する。
+    const char* axisNames[] = { "X", "Y", "Z" };
+
+    double ReplayWorkspace::* minMembers[] = {
+        &ReplayWorkspace::minX_mm,
+        &ReplayWorkspace::minY_mm,
+        &ReplayWorkspace::minZ_mm
+    };
+
+    double ReplayWorkspace::* maxMembers[] = {
+        &ReplayWorkspace::maxX_mm,
+        &ReplayWorkspace::maxY_mm,
+        &ReplayWorkspace::maxZ_mm
+    };
+
+    for (size_t axis = 0; axis < 3; ++axis)
+    {
+        // 上下限の一致。
+        limits = validLimits;
+        auto& workspace = *limits.workspace;
+        workspace.*minMembers[axis] =
+            workspace.*maxMembers[axis];
+
+        std::string name =
+            std::string("Equal workspace bounds ") +
+            axisNames[axis];
+        check(name.c_str(), limits, false);
+
+        // 上下限の逆転。
+        workspace.*minMembers[axis] += 1.0;
+        name = std::string("Reversed workspace bounds ") +
+            axisNames[axis];
+        check(name.c_str(), limits, false);
+
+        // 各上下限のNaN・正負の無限大。
+        for (size_t i = 2; i < 5; ++i)
+        {
+            limits = validLimits;
+            (*limits.workspace).*minMembers[axis] =
+                invalidValues[i];
+
+            name = std::string(invalidNames[i]) +
+                " workspace min " + axisNames[axis];
+            check(name.c_str(), limits, false);
+
+            limits = validLimits;
+            (*limits.workspace).*maxMembers[axis] =
+                invalidValues[i];
+
+            name = std::string(invalidNames[i]) +
+                " workspace max " + axisNames[axis];
+            check(name.c_str(), limits, false);
+        }
+    }
+
     // 実機用制限値が未設定の間は必ず拒否する。
     check(" Unconfigured production limits",
         REPLAY_SAFETY_LIMITS, false);
@@ -3130,7 +3190,7 @@ static bool testReplaySafetyLimits()
         "Replay safety limits tests: %zu passed, %zu failed\n",
         passed, failed);
 
-    return failed == 0 && passed == 32;
+    return failed == 0 && passed == 57;
 }
 
 // Replay用データの全XYZ座標が有限値であるか検査する。
@@ -3153,6 +3213,74 @@ static bool validateReplayPositions(
             {
                 return false;
             }
+        }
+    }
+
+    return true;
+}
+
+// 単一サンプルのXYZ座標が安全可動範囲内にあるか検査する。
+// 境界上の座標を許容し、許容誤差による範囲拡張は行わない。
+// 不正な可動範囲設定値および非有限座標は拒否する。
+// 入力データの変更・自動補正は行わない。
+static bool isPositionInReplayWorkspace(
+    const MotionSample& sample,
+    const ReplayWorkspace& workspace)
+{
+    if (!validateReplayWorkspaceLimits(workspace))
+    {
+        return false;
+    }
+
+    const double x = sample.position[0];
+    const double y = sample.position[1];
+    const double z = sample.position[2];
+
+    if (!std::isfinite(x) ||
+        !std::isfinite(y) ||
+        !std::isfinite(z))
+    {
+        return false;
+    }
+
+    return
+        x >= workspace.minX_mm &&
+        x <= workspace.maxX_mm &&
+        y >= workspace.minY_mm &&
+        y <= workspace.maxY_mm &&
+        z >= workspace.minZ_mm &&
+        z <= workspace.maxZ_mm;
+}
+
+// 全サンプルが安全可動範囲内にあるか検査する。
+// RAWおよびリサンプリング後のデータに共通して使用する。
+// 軸平行直方体は凸集合であるため、隣接点間の
+// 線形補間経路も幾何学的には範囲内に収まる。
+// 入力データの変更・自動補正は行わない。
+static bool validateReplayWorkspace(
+    const std::vector<MotionSample>& data,
+    const ReplaySafetyLimits& limits)
+{
+    // 未設定または不正な安全制限値を拒否する。
+    if (!validateReplaySafetyLimits(limits))
+    {
+        return false;
+    }
+
+    // 空データを拒否する。
+    if (data.empty())
+    {
+        return false;
+    }
+
+    // 全サンプルの座標を検査する。
+    const ReplayWorkspace& workspace = *limits.workspace;
+
+    for (const MotionSample& sample : data)
+    {
+        if (!isPositionInReplayWorkspace(sample, workspace))
+        {
+            return false;
         }
     }
 
@@ -3976,6 +4104,269 @@ static bool testReplaySpeed()
         passed, failed);
 
     return failed == 0 && passed == 32;
+}
+
+// 安全可動範囲検査のオフライン単体試験。
+// 実機への接続および力覚出力は行わない。
+static bool testReplayWorkspace()
+{
+    int passed = 0;
+    int failed = 0;
+
+    const ReplayWorkspace workspace =
+        TEST_REPLAY_WORKSPACE;
+
+    const double nan =
+        std::numeric_limits<double>::quiet_NaN();
+
+    const double inf =
+        std::numeric_limits<double>::infinity();
+
+    auto point = [](double x, double y, double z)
+        {
+            MotionSample sample{};
+            sample.position[0] = x;
+            sample.position[1] = y;
+            sample.position[2] = z;
+            return sample;
+        };
+
+    auto check = [&](const char* name, bool result)
+        {
+            printf("W%02d %s: %s\n",
+                passed + failed + 1,
+                name, result ? "PASS" : "FAIL");
+
+            if (result)
+                ++passed;
+            else
+                ++failed;
+        };
+
+    const auto origin = point(0, 0, 0);
+
+    // 直方体内部の座標。
+    check("Origin",
+        isPositionInReplayWorkspace(origin, workspace));
+
+    check("Interior position",
+        isPositionInReplayWorkspace(
+            point(10, 20, 30), workspace));
+
+    // 各軸について下限・内部・上限を組み合わせる。
+    // 原点以外の26点で全境界面・辺・頂点を検査する。
+    const double xs[] = {
+        workspace.minX_mm, 0.0, workspace.maxX_mm
+    };
+    const double ys[] = {
+        workspace.minY_mm, 0.0, workspace.maxY_mm
+    };
+    const double zs[] = {
+        workspace.minZ_mm, 0.0, workspace.maxZ_mm
+    };
+
+    for (int x = 0; x < 3; ++x)
+    {
+        for (int y = 0; y < 3; ++y)
+        {
+            for (int z = 0; z < 3; ++z)
+            {
+                if (x == 1 && y == 1 && z == 1)
+                    continue;
+
+                char name[64];
+                sprintf_s(name, sizeof(name),
+                    "Boundary (%d,%d,%d)", x, y, z);
+
+                check(name,
+                    isPositionInReplayWorkspace(
+                        point(xs[x], ys[y], zs[z]),
+                        workspace));
+            }
+        }
+    }
+
+    // 各軸方向の範囲外座標と境界直外の座標。
+    const double lower[] = {
+        workspace.minX_mm,
+        workspace.minY_mm,
+        workspace.minZ_mm
+    };
+    const double upper[] = {
+        workspace.maxX_mm,
+        workspace.maxY_mm,
+        workspace.maxZ_mm
+    };
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        MotionSample sample = origin;
+        char name[64];
+
+        sample.position[axis] = lower[axis] - 1.0;
+        sprintf_s(name, sizeof(name),
+            "Below lower bound axis %d", axis);
+        check(name,
+            !isPositionInReplayWorkspace(sample, workspace));
+
+        sample.position[axis] = upper[axis] + 1.0;
+        sprintf_s(name, sizeof(name),
+            "Above upper bound axis %d", axis);
+        check(name,
+            !isPositionInReplayWorkspace(sample, workspace));
+
+        sample.position[axis] =
+            std::nextafter(lower[axis], -inf);
+        sprintf_s(name, sizeof(name),
+            "Immediately below bound axis %d", axis);
+        check(name,
+            !isPositionInReplayWorkspace(sample, workspace));
+
+        sample.position[axis] =
+            std::nextafter(upper[axis], inf);
+        sprintf_s(name, sizeof(name),
+            "Immediately above bound axis %d", axis);
+        check(name,
+            !isPositionInReplayWorkspace(sample, workspace));
+    }
+
+    // 各座標成分のNaN・正負の無限大。
+    const double invalidValues[] = { nan, inf, -inf };
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        for (int i = 0; i < 3; ++i)
+        {
+            MotionSample sample = origin;
+            sample.position[axis] = invalidValues[i];
+
+            char name[64];
+            sprintf_s(name, sizeof(name),
+                "Nonfinite coordinate axis %d type %d",
+                axis, i);
+
+            check(name,
+                !isPositionInReplayWorkspace(sample, workspace));
+        }
+    }
+
+    // 不正な可動範囲設定値を直接渡した場合も拒否する。
+    double ReplayWorkspace::* minMembers[] = {
+        &ReplayWorkspace::minX_mm,
+        &ReplayWorkspace::minY_mm,
+        &ReplayWorkspace::minZ_mm
+    };
+
+    double ReplayWorkspace::* maxMembers[] = {
+        &ReplayWorkspace::maxX_mm,
+        &ReplayWorkspace::maxY_mm,
+        &ReplayWorkspace::maxZ_mm
+    };
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        ReplayWorkspace invalid = workspace;
+        char name[64];
+
+        invalid.*minMembers[axis] =
+            invalid.*maxMembers[axis];
+
+        sprintf_s(name, sizeof(name),
+            "Equal bounds axis %d", axis);
+        check(name,
+            !isPositionInReplayWorkspace(origin, invalid));
+
+        invalid.*minMembers[axis] += 1.0;
+
+        sprintf_s(name, sizeof(name),
+            "Reversed bounds axis %d", axis);
+        check(name,
+            !isPositionInReplayWorkspace(origin, invalid));
+
+        for (int i = 0; i < 3; ++i)
+        {
+            invalid = workspace;
+            invalid.*minMembers[axis] = invalidValues[i];
+
+            sprintf_s(name, sizeof(name),
+                "Nonfinite lower bound axis %d type %d",
+                axis, i);
+            check(name,
+                !isPositionInReplayWorkspace(origin, invalid));
+
+            invalid = workspace;
+            invalid.*maxMembers[axis] = invalidValues[i];
+
+            sprintf_s(name, sizeof(name),
+                "Nonfinite upper bound axis %d type %d",
+                axis, i);
+            check(name,
+                !isPositionInReplayWorkspace(origin, invalid));
+        }
+    }
+
+    // 全サンプル検査用の仮設定値。
+    // 実機用の安全制限値ではない。
+    const ReplaySafetyLimits limits{
+        100, 1000, 10, 5.0, 100.0, 1000.0,
+        workspace
+    };
+
+    const auto inside = point(10, 20, 30);
+    const auto outside = point(
+        workspace.maxX_mm + 1.0, 0, 0);
+
+    check("Empty data",
+        !validateReplayWorkspace({}, limits));
+
+    check("Single inside sample",
+        validateReplayWorkspace({ origin }, limits));
+
+    check("All samples inside",
+        validateReplayWorkspace(
+            { origin, inside, origin }, limits));
+
+    check("Boundary endpoints",
+        validateReplayWorkspace({
+            point(xs[0], ys[0], zs[0]),
+            point(xs[2], ys[2], zs[2])
+            }, limits));
+
+    check("First sample outside",
+        !validateReplayWorkspace(
+            { outside, origin, inside }, limits));
+
+    check("Middle sample outside",
+        !validateReplayWorkspace(
+            { origin, outside, inside }, limits));
+
+    check("Last sample outside",
+        !validateReplayWorkspace(
+            { origin, inside, outside }, limits));
+
+    check("Nonfinite sample",
+        !validateReplayWorkspace(
+            { origin, point(0, nan, 0) }, limits));
+
+    ReplaySafetyLimits invalidLimits = limits;
+    invalidLimits.workspace.reset();
+
+    check("Unset workspace",
+        !validateReplayWorkspace(
+            { origin }, invalidLimits));
+
+    invalidLimits = limits;
+    invalidLimits.workspace->minX_mm =
+        invalidLimits.workspace->maxX_mm;
+
+    check("Invalid workspace",
+        !validateReplayWorkspace(
+            { origin }, invalidLimits));
+
+    printf("Replay workspace tests: %d passed, %d failed\n",
+        passed, failed);
+
+    return failed == 0 && passed == 83;
 }
 
 // Replay用座標・隣接サンプル間距離のオフライン単体試験。
@@ -6786,6 +7177,9 @@ int main(int argc, char* argv[])
     // Replay加速度検査のオフライン単体試験を実行する。
     bool testAcceleration = false;
 
+    // Replay安全可動範囲検査のオフライン単体試験を実行する。
+    bool testWorkspace = false;
+
     // Touchを使用しないCSV書き出し試験モード。
     bool testWriteCSV = false;
 
@@ -6933,6 +7327,12 @@ for (int i = 1; i < argc; ++i) {
         testAcceleration = true;
         }
 
+     // Replay安全可動範囲検査の単体試験を指定する。
+    else if (strcmp(argv[i], "--test-replay-workspace") == 0)
+    {
+        testWorkspace = true;
+        }
+
     else if (strcmp(argv[i], "--test-write-csv") == 0)
     {
         testWriteCSV = true;
@@ -6978,6 +7378,40 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// Replay安全可動範囲検査は他の動作モードやファイル指定と
+// 併用できない。言語指定・Verbose指定は許可する。
+if (testWorkspace)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testRawTiming ||
+        testResampledTiming ||
+        testAudio ||
+        testGeometry ||
+        testSpeed ||
+        testAcceleration ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-workspace cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // Replay加速度検査は他の動作モードやファイル指定と
@@ -7301,6 +7735,13 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// Touchを初期化する前に安全可動範囲の単体試験を実行し、
+// 試験結果を終了コードとして返す。
+if (testWorkspace)
+{
+    return testReplayWorkspace() ? 0 : 1;
 }
 
 // Touchを初期化する前に加速度検査の単体試験を実行し、
