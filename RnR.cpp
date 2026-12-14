@@ -83,6 +83,19 @@ struct MotionSample
     double audio_amplitude = 0.0;
 };
 
+// Replayで許容する安全可動範囲。
+// Touchのデバイス座標系における軸平行直方体。
+// 単位はmm。メーカー定義の可動範囲とは区別する。
+struct ReplayWorkspace
+{
+    double minX_mm;
+    double maxX_mm;
+    double minY_mm;
+    double maxY_mm;
+    double minZ_mm;
+    double maxZ_mm;
+};
+
 // Replay軌道データの事前安全性検査に使用する制限値。
 // 未設定の項目はstd::nulloptで管理し、
 // 安全性検査では未設定のままの使用を拒否する。
@@ -94,11 +107,23 @@ struct ReplaySafetyLimits
     std::optional<double> maxStepDistance_mm;
     std::optional<double> maxSpeed_mm_s;
     std::optional<double> maxAcceleration_mm_s2;
+
+    // 安全可動範囲。未設定時はReplayを許可しない。
+    std::optional<ReplayWorkspace> workspace;
 };
 
 // 実機用の安全制限値。
 // 設定根拠が確定するまでは全項目を未設定とする。
 static const ReplaySafetyLimits REPLAY_SAFETY_LIMITS{};
+
+// オフライン単体試験専用の仮想安全可動範囲。
+// 実機の可動範囲を表すものではない。
+// 原点に対して非対称な直方体とする。
+static constexpr ReplayWorkspace TEST_REPLAY_WORKSPACE{
+    -100.0, 200.0,
+    -150.0, 250.0,
+    -200.0, 300.0
+};
 
 // Recordによって取得した実測データ
 static std::vector<MotionSample> recordedData;
@@ -2466,6 +2491,24 @@ bool resampleReplayData()
     return true;
 }
 
+// 安全可動範囲の設定値を検査する。
+// 全上下限が有限であり、各軸に正の幅があることを要求する。
+// 実機の物理的な可動範囲との適合性は別途確認する。
+static bool validateReplayWorkspaceLimits(
+    const ReplayWorkspace& workspace)
+{
+    return
+        std::isfinite(workspace.minX_mm) &&
+        std::isfinite(workspace.maxX_mm) &&
+        std::isfinite(workspace.minY_mm) &&
+        std::isfinite(workspace.maxY_mm) &&
+        std::isfinite(workspace.minZ_mm) &&
+        std::isfinite(workspace.maxZ_mm) &&
+        workspace.minX_mm < workspace.maxX_mm &&
+        workspace.minY_mm < workspace.maxY_mm &&
+        workspace.minZ_mm < workspace.maxZ_mm;
+}
+
 // Replay軌道の事前検査に使用する安全制限値の
 // 設定状態および数値の妥当性を検査する。
 // 未設定・不正値を拒否し、自動補正は行わない。
@@ -2479,8 +2522,8 @@ static bool validateReplaySafetyLimits(
         !limits.maxRawInterval_ms.has_value() ||
         !limits.maxStepDistance_mm.has_value() ||
         !limits.maxSpeed_mm_s.has_value() ||
-        !limits.maxAcceleration_mm_s2.has_value())
-    {
+        !limits.maxAcceleration_mm_s2.has_value() ||
+        !limits.workspace.has_value()) {
         return false;
     }
 
@@ -2516,6 +2559,12 @@ static bool validateReplaySafetyLimits(
     // 加速度の上限 [mm/s^2]
     if (!std::isfinite(*limits.maxAcceleration_mm_s2) ||
         *limits.maxAcceleration_mm_s2 <= 0.0)
+    {
+        return false;
+    }
+
+    // 安全可動範囲の不正な設定値を拒否する。
+    if (!validateReplayWorkspaceLimits(*limits.workspace))
     {
         return false;
     }
@@ -2659,7 +2708,8 @@ static bool testResampledReplayTiming()
         5,
         1.0,
         10.0,
-        100.0
+        100.0,
+       TEST_REPLAY_WORKSPACE
     };
 
     size_t passed = 0;
@@ -2803,7 +2853,8 @@ static bool testRawReplayTiming()
         10,
         1.0,
         10.0,
-        100.0
+        100.0,
+        TEST_REPLAY_WORKSPACE
     };
 
     size_t passed = 0;
@@ -2945,7 +2996,8 @@ static bool testReplaySafetyLimits()
         10,
         1.0,
         10.0,
-        100.0
+        100.0,
+        TEST_REPLAY_WORKSPACE
     };
 
     size_t passed = 0;
@@ -3422,7 +3474,8 @@ static bool testReplayAcceleration()
 {
     // 試験専用の制限値。実機には使用しない。
     const ReplaySafetyLimits limits{
-        100, 1000, 10, 5.0, 100.0, 1000.0
+    100, 1000, 10, 5.0, 100.0, 1000.0,
+    TEST_REPLAY_WORKSPACE
     };
 
     const double nan =
@@ -3672,7 +3725,8 @@ static bool testReplaySpeed()
 {
     // 試験専用の制限値。実機には使用しない。
     const ReplaySafetyLimits limits{
-        100, 1000, 10, 5.0, 100.0, 1000.0
+    100, 1000, 10, 5.0, 100.0, 1000.0,
+    TEST_REPLAY_WORKSPACE
     };
 
     const double nan =
@@ -3933,7 +3987,8 @@ static bool testReplayGeometry()
 
     // 試験専用の制限値。実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
-        100, 1000, 10, 5.0, 100.0, 1000.0
+    100, 1000, 10, 5.0, 100.0, 1000.0,
+    TEST_REPLAY_WORKSPACE
     };
 
     const double nan =
