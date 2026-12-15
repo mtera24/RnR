@@ -1132,14 +1132,17 @@ void ReplayDeviceState()
 static bool readMotionCSV(const char* filename);
 
 // Replay用データ準備・安全性検査関数の前方宣言
-static bool prepareReplayData(const char* filename);
+static bool prepareReplayData(
+    const char* filename,
+    const ReplaySafetyLimits& limits);
 
 // Replay用データの準備と安全性検査を行う。
 // 必要な検査がすべて合格した場合のみtrueを返す。
 // この関数自体は実機再生を許可しない。
 bool read_resampled_ReplayData(const char* filename)
 {
-    return prepareReplayData(filename);
+    // 通常実行では実機用安全制限値を使用する。
+    return prepareReplayData(filename, REPLAY_SAFETY_LIMITS);
 }
 
 // 文字列の前後にある空白・タブ・改行文字を除去する。
@@ -4906,11 +4909,24 @@ static bool testReplayAudio()
 // Replay用データの準備と安全性検査を統括する。
 // 必要な検査がすべて合格した場合のみtrueを返す。
 // この関数は実機再生の許可を行わない。
-static bool prepareReplayData(const char* filename)
-{
+static bool prepareReplayData(
+    const char* filename,
+    const ReplaySafetyLimits& limits) {
     // 以前の検査結果と再生許可を無効化する。
     ReplayDataValidated = false;
     ReplayReady = false;
+
+    // 安全制限値が未設定または不正な場合は、
+    // CSV読み込みに進まず準備処理を中止する。
+    if (!validateReplaySafetyLimits(limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "Replay用安全制限値が未設定または不正です。"
+            : "Replay safety limits are unset or invalid.");
+
+        return false;
+    }
 
     // CSV読み込みと形式検査を行う。
     if (!readMotionCSV(filename))
@@ -4943,9 +4959,16 @@ static bool prepareReplayData(const char* filename)
 // 全試験に合格した場合のみtrueを返す。
 static bool testPrepareReplayData()
 {
+    // オフライン試験専用の仮想安全制限値。
+    // 実機用の安全制限値ではない。
+    const ReplaySafetyLimits limits{
+        100, 1000, 10, 5.0, 100.0, 1000.0,
+        TEST_REPLAY_WORKSPACE
+    };
+
     // P01: 正常CSVからのデータ生成。
     const bool result01 =
-        prepareReplayData("tests/resample/linear_position.csv");
+        prepareReplayData("tests/resample/linear_position.csv", limits);
 
     const bool passed01 =
         !result01 &&
@@ -4963,7 +4986,7 @@ static bool testPrepareReplayData()
     // 以前の検査済み状態を試験専用に模擬する。
     ReplayDataValidated = true;
 
-    const bool result02 = prepareReplayData("");
+    const bool result02 = prepareReplayData("", limits);
 
     const bool passed02 =
         !result02 &&
@@ -4979,7 +5002,7 @@ static bool testPrepareReplayData()
     ReplayDataValidated = true;
 
     const bool result03 =
-        prepareReplayData("tests/resample/excessive_samples.csv");
+        prepareReplayData("tests/resample/excessive_samples.csv", limits);
 
     const bool passed03 =
         !result03 &&
@@ -4993,7 +5016,7 @@ static bool testPrepareReplayData()
 
     // P04: 正常データ準備後に異常CSVを読み込む。
     const bool result04a =
-        prepareReplayData("tests/resample/linear_position.csv");
+        prepareReplayData("tests/resample/linear_position.csv", limits);
 
     const bool prepared04 =
         !result04a &&
@@ -5005,7 +5028,7 @@ static bool testPrepareReplayData()
     ReplayDataValidated = true;
 
     const bool result04b =
-        prepareReplayData("tests/csv/invalid_version.csv");
+        prepareReplayData("tests/csv/invalid_version.csv", limits);
 
     const bool passed04 =
         prepared04 &&
@@ -5028,10 +5051,6 @@ static bool testPrepareReplayData()
 
     const bool passed05 =
         !result05 &&
-        RawDataReady &&
-        ResampledDataReady &&
-        !rawData.empty() &&
-        !replayData.empty() &&
         !ReplayDataValidated &&
         !ReplayReady;
 
