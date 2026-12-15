@@ -5019,17 +5019,96 @@ static bool prepareReplayData(
         return false;
     }
 
-    // TODO: リサンプリング後の軌道安全性検査。
-    // TODO: リサンプリング後の音声適合性検査。
+    // リサンプリング後の時刻・点数・総時間を検査する。
+    // 加速度検査に必要な最低3点を要求する。
+    if (replayData.size() < 3 ||
+        !validateResampledReplayTiming(replayData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の時刻・点数・総時間の安全検査に失敗しました。"
+            : "Resampled validation failed: timing, sample count or duration.");
 
-    // 安全性検査が未実装のため、
-    // データ生成に成功しても検査合格とはしない。
+        return false;
+    }
+
+    // リサンプリング後の音出力適合性を検査する。
+    if (!validateReplayAudio(replayData, rawMetadata, rawColumns))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の音出力の適合性検査に失敗しました。"
+            : "Resampled validation failed: unsupported audio.");
+
+        return false;
+    }
+
+    // リサンプリング後の座標の有限性を検査する。
+    if (!validateReplayPositions(replayData))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の座標の有限性検査に失敗しました。"
+            : "Resampled validation failed: invalid coordinates.");
+
+        return false;
+    }
+
+    // リサンプリング後の座標が安全可動範囲内にあることを確認する。
+    if (!validateReplayWorkspace(replayData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の座標が安全可動範囲外です。"
+            : "Resampled validation failed: workspace limit.");
+
+        return false;
+    }
+
+    // リサンプリング後の隣接点間距離を検査する。
+    if (!validateReplayStepDistance(replayData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の隣接点間距離の安全検査に失敗しました。"
+            : "Resampled validation failed: step distance.");
+
+        return false;
+    }
+
+    // リサンプリング後の移動速度を検査する。
+    if (!validateReplaySpeed(replayData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の移動速度の安全検査に失敗しました。"
+            : "Resampled validation failed: speed.");
+
+        return false;
+    }
+
+    // リサンプリング後の加速度を検査する。
+    if (!validateReplayAcceleration(replayData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "リサンプリング後の加速度の安全検査に失敗しました。"
+            : "Resampled validation failed: acceleration.");
+
+        return false;
+    }
+
+    // 全安全検査に合格したことを記録する。
+    // データ検査合格は実機Replayの許可を意味しない。
+    ReplayDataValidated = true;
+    ReplayReady = false;
+
     fprintf(stderr, "%s\n",
         strcmp(Language, "ja") == 0
-        ? "安全性検査が未実装のため、再生できません。"
-        : "Replay unavailable: safety validation is not implemented.");
+        ? "Replayデータの安全検査に合格しました。"
+        : "Replay data passed safety validation.");
 
-    return false;
+    return true;
 }
 
 // Touchを使用せずにReplay準備処理を検証する。
@@ -5048,12 +5127,12 @@ static bool testPrepareReplayData()
         prepareReplayData("tests/replay/valid_raw.csv", limits);
 
     const bool passed01 =
-        !result01 &&
+        result01 &&
         RawDataReady &&
         ResampledDataReady &&
         !rawData.empty() &&
         !replayData.empty() &&
-        !ReplayDataValidated &&
+        ReplayDataValidated &&
         !ReplayReady;
 
     fprintf(stderr, "P01 Valid CSV: %s\n",
@@ -5075,7 +5154,8 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P02 CSV load failure: %s\n",
         passed02 ? "PASS" : "FAIL");
 
-    // P03: CSV読み込み成功後のRAW時刻安全検査による拒否。    ReplayDataValidated = true;
+    // P03: CSV読み込み成功後のRAW時刻安全検査による拒否。
+    ReplayDataValidated = true;
 
     const bool result03 =
         prepareReplayData("tests/resample/excessive_samples.csv", limits);
@@ -5095,13 +5175,11 @@ static bool testPrepareReplayData()
         prepareReplayData("tests/replay/valid_raw.csv", limits);
 
     const bool prepared04 =
-        !result04a &&
+        result04a &&
         RawDataReady &&
         ResampledDataReady &&
-        !ReplayDataValidated &&
+        ReplayDataValidated &&
         !ReplayReady;
-
-    ReplayDataValidated = true;
 
     const bool result04b =
         prepareReplayData("tests/csv/invalid_version.csv", limits);
@@ -5180,6 +5258,26 @@ static bool testPrepareReplayData()
         "P11 RAW acceleration rejection",
         "tests/replay/invalid_acceleration.csv");
 
+    // P12: RAW検査合格後、リサンプリングによって
+    // 最小点数を下回るデータが拒否されることを確認する。
+    ReplayDataValidated = true;
+
+    const bool result12 =
+        prepareReplayData(
+            "tests/replay/invalid_resampled_count.csv", limits);
+
+    const bool passed12 =
+        !result12 &&
+        RawDataReady &&
+        ResampledDataReady &&
+        rawData.size() == 3 &&
+        replayData.size() == 2 &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P12 Resampled count rejection: %s\n",
+        passed12 ? "PASS" : "FAIL");
+
     // 試験専用の模擬状態を残さない。
     ReplayDataValidated = false;
     ReplayReady = false;
@@ -5195,7 +5293,8 @@ static bool testPrepareReplayData()
         passed08 &&
         passed09 &&
         passed10 &&
-        passed11;
+        passed11 &&
+        passed12;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
