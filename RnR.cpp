@@ -5195,16 +5195,29 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P04 Stale state invalidation: %s\n",
         passed04 ? "PASS" : "FAIL");
 
-    // P05: 既存Replay入口を経由したデータ準備。
-    // 以前の検査済み状態を試験専用に模擬する。
-    ReplayDataValidated = true;
+    // P05: 正常データの安全検査合格後、
+// 実機用安全制限値が未設定の場合の拒否を確認する。
+    const bool result05a =
+        prepareReplayData("tests/replay/valid_raw.csv", limits);
 
-    const bool result05 =
+    const bool prepared05 =
+        result05a &&
+        RawDataReady &&
+        ResampledDataReady &&
+        ReplayDataValidated &&
+        !ReplayReady;
+
+    const bool result05b =
         read_resampled_ReplayData(
-            "tests/resample/linear_position.csv");
+            "tests/replay/valid_raw.csv");
 
+    // 旧データと準備フラグが残存していても、
+    // 安全検査合格状態と再生許可は無効化される。
     const bool passed05 =
-        !result05 &&
+        prepared05 &&
+        !result05b &&
+        RawDataReady &&
+        ResampledDataReady &&
         !ReplayDataValidated &&
         !ReplayReady;
 
