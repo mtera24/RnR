@@ -4934,7 +4934,84 @@ static bool prepareReplayData(
         return false;
     }
 
-    // TODO: RAWデータの音声適合性検査。
+    // RAW時刻・点数・総時間を検査する。
+    // 加速度検査に必要な最低3点を要求する。
+    if (rawData.size() < 3 ||
+        !validateRawReplayTiming(rawData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW時刻・点数・総時間の安全検査に失敗しました。"
+            : "RAW validation failed: timing, sample count or duration.");
+
+        return false;
+    }
+
+    // RAW音出力の適合性を検査する。
+    if (!validateReplayAudio(rawData, rawMetadata, rawColumns))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW音出力の適合性検査に失敗しました。"
+            : "RAW validation failed: unsupported audio.");
+
+        return false;
+    }
+
+    // RAW座標の有限性を検査する。
+    if (!validateReplayPositions(rawData))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW座標の有限性検査に失敗しました。"
+            : "RAW validation failed: invalid coordinates.");
+
+        return false;
+    }
+
+    // RAW座標が安全可動範囲内にあることを確認する。
+    if (!validateReplayWorkspace(rawData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW座標が安全可動範囲外です。"
+            : "RAW validation failed: workspace limit.");
+
+        return false;
+    }
+
+    // RAW隣接点間距離を検査する。
+    if (!validateReplayStepDistance(rawData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW隣接点間距離の安全検査に失敗しました。"
+            : "RAW validation failed: step distance.");
+
+        return false;
+    }
+
+    // RAW移動速度を検査する。
+    if (!validateReplaySpeed(rawData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW移動速度の安全検査に失敗しました。"
+            : "RAW validation failed: speed.");
+
+        return false;
+    }
+
+    // RAW加速度を検査する。
+    if (!validateReplayAcceleration(rawData, limits))
+    {
+        fprintf(stderr, "%s\n",
+            strcmp(Language, "ja") == 0
+            ? "RAW加速度の安全検査に失敗しました。"
+            : "RAW validation failed: acceleration.");
+
+        return false;
+    }
 
     // Replay用データを生成する。
     if (!resampleReplayData())
@@ -4968,7 +5045,7 @@ static bool testPrepareReplayData()
 
     // P01: 正常CSVからのデータ生成。
     const bool result01 =
-        prepareReplayData("tests/resample/linear_position.csv", limits);
+        prepareReplayData("tests/replay/valid_raw.csv", limits);
 
     const bool passed01 =
         !result01 &&
@@ -4998,8 +5075,7 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P02 CSV load failure: %s\n",
         passed02 ? "PASS" : "FAIL");
 
-    // P03: CSV読み込み成功後のリサンプリング失敗。
-    ReplayDataValidated = true;
+    // P03: CSV読み込み成功後のRAW時刻安全検査による拒否。    ReplayDataValidated = true;
 
     const bool result03 =
         prepareReplayData("tests/resample/excessive_samples.csv", limits);
@@ -5011,12 +5087,12 @@ static bool testPrepareReplayData()
         !ReplayDataValidated &&
         !ReplayReady;
 
-    fprintf(stderr, "P03 Resampling failure: %s\n",
+    fprintf(stderr, "P03 RAW timing rejection: %s\n",
         passed03 ? "PASS" : "FAIL");
 
     // P04: 正常データ準備後に異常CSVを読み込む。
     const bool result04a =
-        prepareReplayData("tests/resample/linear_position.csv", limits);
+        prepareReplayData("tests/replay/valid_raw.csv", limits);
 
     const bool prepared04 =
         !result04a &&
@@ -5057,6 +5133,53 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P05 Replay entry point: %s\n",
         passed05 ? "PASS" : "FAIL");
 
+    // RAW安全検査で異常データが拒否され、
+    // リサンプリングに進まないことを確認する。
+    const auto testRawRejection =
+        [&](const char* label, const char* filename)
+        {
+            ReplayDataValidated = true;
+
+            const bool result =
+                prepareReplayData(filename, limits);
+
+            const bool passed =
+                !result &&
+                RawDataReady &&
+                !ResampledDataReady &&
+                !ReplayDataValidated &&
+                !ReplayReady;
+
+            fprintf(stderr, "%s: %s\n",
+                label, passed ? "PASS" : "FAIL");
+
+            return passed;
+        };
+
+    const bool passed06 = testRawRejection(
+        "P06 RAW interval rejection",
+        "tests/replay/invalid_interval.csv");
+
+    const bool passed07 = testRawRejection(
+        "P07 RAW audio rejection",
+        "tests/replay/invalid_audio.csv");
+
+    const bool passed08 = testRawRejection(
+        "P08 RAW workspace rejection",
+        "tests/replay/invalid_workspace.csv");
+
+    const bool passed09 = testRawRejection(
+        "P09 RAW distance rejection",
+        "tests/replay/invalid_distance.csv");
+
+    const bool passed10 = testRawRejection(
+        "P10 RAW speed rejection",
+        "tests/replay/invalid_speed.csv");
+
+    const bool passed11 = testRawRejection(
+        "P11 RAW acceleration rejection",
+        "tests/replay/invalid_acceleration.csv");
+
     // 試験専用の模擬状態を残さない。
     ReplayDataValidated = false;
     ReplayReady = false;
@@ -5066,7 +5189,13 @@ static bool testPrepareReplayData()
         passed02 &&
         passed03 &&
         passed04 &&
-        passed05;
+        passed05 &&
+        passed06 &&
+        passed07 &&
+        passed08 &&
+        passed09 &&
+        passed10 &&
+        passed11;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
