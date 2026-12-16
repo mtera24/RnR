@@ -319,6 +319,174 @@ struct ReplayStateManagement
             std::memory_order_seq_cst) == 0;
     }
 
+    // 有効な開始要求を受理して誘導状態へ移行する。
+    // サーボスレッド専用。
+    bool tryEnterGuiding(uint64_t session)
+    {
+        if (!hasPendingStartRequest(session))
+        {
+            return false;
+        }
+
+        progress.store(
+            ReplayProgress::Guiding,
+            std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 停止要求を受理して停止処理状態へ移行する。
+    // サーボスレッド専用。
+    bool tryEnterStoppingByRequest(uint64_t session)
+    {
+        if (!hasPendingStopRequest(session))
+        {
+            return false;
+        }
+
+        const ReplayProgress current =
+            progress.load(std::memory_order_seq_cst);
+
+        if (current != ReplayProgress::Idle &&
+            current != ReplayProgress::Guiding &&
+            current != ReplayProgress::Playing)
+        {
+            return false;
+        }
+
+        progress.store(
+            ReplayProgress::Stopping,
+            std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 開始位置到達・再生許可・安全条件成立後に再生を開始する。
+    // サーボスレッド専用。
+    bool tryEnterPlaying(
+        uint64_t session,
+        bool startPositionReached,
+        bool safetyConditionsSatisfied)
+    {
+        if (session == 0 ||
+            !startPositionReached ||
+            !safetyConditionsSatisfied)
+        {
+            return false;
+        }
+
+        if (publishedSession.load(
+            std::memory_order_seq_cst) != session ||
+            startSession.load(
+                std::memory_order_seq_cst) != session ||
+            playSession.load(
+                std::memory_order_seq_cst) != session ||
+            releasedSession.load(
+                std::memory_order_seq_cst) != 0 ||
+            progress.load(
+                std::memory_order_seq_cst) != ReplayProgress::Guiding)
+        {
+            return false;
+        }
+
+        // 停止要求を再生許可より優先する。
+        if (stopSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        progress.store(
+            ReplayProgress::Playing,
+            std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 正常再生終了後に停止処理状態へ移行する。
+    // サーボスレッド専用。
+    bool tryEnterStoppingByCompletion(
+        uint64_t session,
+        bool playbackCompleted)
+    {
+        if (session == 0 ||
+            !playbackCompleted ||
+            publishedSession.load(
+                std::memory_order_seq_cst) != session ||
+            releasedSession.load(
+                std::memory_order_seq_cst) != 0 ||
+            progress.load(
+                std::memory_order_seq_cst) != ReplayProgress::Playing)
+        {
+            return false;
+        }
+
+        progress.store(
+            ReplayProgress::Stopping,
+            std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 異常検出時に異常状態へ移行する。
+    // サーボスレッド専用。
+    bool tryEnterFault(
+        uint64_t session,
+        bool faultDetected)
+    {
+        if (session == 0 ||
+            !faultDetected ||
+            publishedSession.load(
+                std::memory_order_seq_cst) != session ||
+            releasedSession.load(
+                std::memory_order_seq_cst) == session)
+        {
+            return false;
+        }
+
+        const ReplayProgress current =
+            progress.load(std::memory_order_seq_cst);
+
+        if (current != ReplayProgress::Idle &&
+            current != ReplayProgress::Guiding &&
+            current != ReplayProgress::Playing &&
+            current != ReplayProgress::Stopping)
+        {
+            return false;
+        }
+
+        progress.store(
+            ReplayProgress::Fault,
+            std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 異常検出後に停止処理状態へ移行する。
+    // サーボスレッド専用。
+    bool tryEnterStoppingFromFault(
+        uint64_t session,
+        bool stoppingPossible)
+    {
+        if (session == 0 ||
+            !stoppingPossible ||
+            publishedSession.load(
+                std::memory_order_seq_cst) != session ||
+            releasedSession.load(
+                std::memory_order_seq_cst) == session ||
+            progress.load(
+                std::memory_order_seq_cst) != ReplayProgress::Fault)
+        {
+            return false;
+        }
+
+        progress.store(
+            ReplayProgress::Stopping,
+            std::memory_order_seq_cst);
+
+        return true;
+    }
+
     // 該当セッションの参照終了を通知する。
     // サーボスレッド専用。
     bool tryNotifyReleased(
@@ -5958,6 +6126,303 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P22 Replay release notification: %s\n",
         passed22 ? "PASS" : "FAIL");
 
+    // P23: 正常なReplay進行状態の遷移。
+    ReplayStateManagement p23State;
+
+    const bool p23UnpublishedRejected =
+        !p23State.tryEnterGuiding(1);
+
+    const bool p23Published =
+        p23State.tryPublishData(true) &&
+        !p23State.tryEnterGuiding(1) &&
+        p23State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Idle &&
+        !p23State.canModifyData();
+
+    const bool p23Guiding =
+        p23State.tryRequestStart(1, true) &&
+        p23State.tryEnterGuiding(1) &&
+        p23State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Guiding &&
+        !p23State.tryEnterGuiding(1) &&
+        !p23State.tryEnterPlaying(1, true, true);
+
+    // 利用者による再生許可要求を模擬する。
+    p23State.playSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool p23Playing =
+        p23State.tryEnterPlaying(1, true, true) &&
+        p23State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Playing &&
+        !p23State.tryEnterPlaying(1, true, true) &&
+        !p23State.canModifyData();
+
+    const bool p23Stopping =
+        p23State.tryEnterStoppingByCompletion(1, true) &&
+        p23State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopping &&
+        !p23State.tryReleaseData() &&
+        !p23State.canModifyData();
+
+    const bool p23Stopped =
+        p23State.tryNotifyReleased(1, true) &&
+        p23State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopped &&
+        !p23State.tryEnterGuiding(1) &&
+        !p23State.tryEnterPlaying(1, true, true) &&
+        !p23State.canModifyData();
+
+    const bool p23Released =
+        p23State.tryReleaseData() &&
+        p23State.canModifyData();
+
+    const bool passed23 =
+        p23UnpublishedRejected &&
+        p23Published &&
+        p23Guiding &&
+        p23Playing &&
+        p23Stopping &&
+        p23Stopped &&
+        p23Released;
+
+    fprintf(stderr, "P23 Replay normal progress transitions: %s\n",
+        passed23 ? "PASS" : "FAIL");
+
+    // P24: 停止要求の優先処理と再開禁止。
+    ReplayStateManagement p24IdleState;
+
+    const bool p24IdleStop =
+        p24IdleState.tryPublishData(true) &&
+        p24IdleState.tryRequestStart(1, true) &&
+        p24IdleState.tryRequestStop(1) &&
+        !p24IdleState.tryEnterGuiding(1) &&
+        !p24IdleState.tryEnterStoppingByRequest(0) &&
+        !p24IdleState.tryEnterStoppingByRequest(2) &&
+        p24IdleState.tryEnterStoppingByRequest(1) &&
+        p24IdleState.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopping &&
+        !p24IdleState.tryEnterGuiding(1) &&
+        !p24IdleState.tryReleaseData() &&
+        !p24IdleState.canModifyData();
+
+    ReplayStateManagement p24GuidingState;
+
+    const bool p24GuidingPrepared =
+        p24GuidingState.tryPublishData(true) &&
+        p24GuidingState.tryRequestStart(1, true) &&
+        p24GuidingState.tryEnterGuiding(1);
+
+    // 再生許可要求を模擬する。
+    p24GuidingState.playSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool p24GuidingStop =
+        p24GuidingState.tryRequestStop(1) &&
+        !p24GuidingState.tryEnterPlaying(1, true, true) &&
+        p24GuidingState.tryEnterStoppingByRequest(1) &&
+        p24GuidingState.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopping &&
+        !p24GuidingState.tryEnterPlaying(1, true, true) &&
+        !p24GuidingState.tryEnterStoppingByRequest(1) &&
+        !p24GuidingState.canModifyData();
+
+    ReplayStateManagement p24PlayingState;
+
+    const bool p24PlayingPrepared =
+        p24PlayingState.tryPublishData(true) &&
+        p24PlayingState.tryRequestStart(1, true) &&
+        p24PlayingState.tryEnterGuiding(1);
+
+    // 再生許可要求を模擬する。
+    p24PlayingState.playSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool p24PlayingStop =
+        p24PlayingState.tryEnterPlaying(1, true, true) &&
+        p24PlayingState.tryRequestStop(1) &&
+        p24PlayingState.tryEnterStoppingByRequest(1) &&
+        p24PlayingState.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopping &&
+        !p24PlayingState.tryEnterGuiding(1) &&
+        !p24PlayingState.tryEnterPlaying(1, true, true) &&
+        !p24PlayingState.tryReleaseData() &&
+        !p24PlayingState.canModifyData();
+
+    const bool passed24 =
+        p24IdleStop &&
+        p24GuidingPrepared &&
+        p24GuidingStop &&
+        p24PlayingPrepared &&
+        p24PlayingStop;
+
+    fprintf(stderr, "P24 Replay stop progress transitions: %s\n",
+        passed24 ? "PASS" : "FAIL");
+
+    // P25: 各進行状態からの異常検出と停止処理。
+    const ReplayProgress p25SourceStates[] = {
+        ReplayProgress::Idle,
+        ReplayProgress::Guiding,
+        ReplayProgress::Playing,
+        ReplayProgress::Stopping
+    };
+
+    bool passed25 = true;
+
+    for (const ReplayProgress source : p25SourceStates)
+    {
+        ReplayStateManagement state;
+
+        const bool prepared =
+            state.tryPublishData(true);
+
+        // 異常検出直前の進行状態を模擬する。
+        state.progress.store(
+            source, std::memory_order_seq_cst);
+
+        const bool invalidRejected =
+            !state.tryEnterFault(0, true) &&
+            !state.tryEnterFault(2, true) &&
+            !state.tryEnterFault(1, false) &&
+            state.progress.load(
+                std::memory_order_seq_cst) == source;
+
+        const bool faultAccepted =
+            state.tryEnterFault(1, true) &&
+            state.progress.load(
+                std::memory_order_seq_cst) ==
+            ReplayProgress::Fault &&
+            !state.tryEnterFault(1, true) &&
+            !state.tryEnterGuiding(1) &&
+            !state.tryEnterPlaying(1, true, true) &&
+            !state.tryNotifyReleased(1, true) &&
+            !state.tryReleaseData() &&
+            !state.canModifyData();
+
+        const bool stoppingRejected =
+            !state.tryEnterStoppingFromFault(0, true) &&
+            !state.tryEnterStoppingFromFault(2, true) &&
+            !state.tryEnterStoppingFromFault(1, false) &&
+            state.progress.load(
+                std::memory_order_seq_cst) ==
+            ReplayProgress::Fault;
+
+        const bool stoppingAccepted =
+            state.tryEnterStoppingFromFault(1, true) &&
+            state.progress.load(
+                std::memory_order_seq_cst) ==
+            ReplayProgress::Stopping &&
+            !state.tryEnterStoppingFromFault(1, true) &&
+            !state.tryReleaseData() &&
+            !state.canModifyData();
+
+        const bool stoppedProtected =
+            state.tryNotifyReleased(1, true) &&
+            state.progress.load(
+                std::memory_order_seq_cst) ==
+            ReplayProgress::Stopped &&
+            !state.tryEnterFault(1, true) &&
+            !state.tryEnterGuiding(1) &&
+            !state.tryEnterPlaying(1, true, true) &&
+            !state.canModifyData() &&
+            state.tryReleaseData() &&
+            state.canModifyData();
+
+        passed25 =
+            passed25 &&
+            prepared &&
+            invalidRejected &&
+            faultAccepted &&
+            stoppingRejected &&
+            stoppingAccepted &&
+            stoppedProtected;
+    }
+
+    fprintf(stderr, "P25 Replay fault progress transitions: %s\n",
+        passed25 ? "PASS" : "FAIL");
+
+    // P26: 不正な進行状態遷移の拒否。
+    ReplayStateManagement p26State;
+
+    const bool p26UnpublishedRejected =
+        !p26State.tryEnterFault(1, true) &&
+        !p26State.tryEnterStoppingByRequest(1) &&
+        !p26State.tryEnterPlaying(1, true, true) &&
+        !p26State.tryEnterStoppingByCompletion(1, true) &&
+        !p26State.tryEnterStoppingFromFault(1, true);
+
+    const bool p26IdleRejected =
+        p26State.tryPublishData(true) &&
+        !p26State.tryEnterStoppingByRequest(1) &&
+        !p26State.tryEnterStoppingByCompletion(1, true) &&
+        !p26State.tryEnterStoppingFromFault(1, true) &&
+        p26State.tryRequestStart(1, true) &&
+        !p26State.tryEnterGuiding(0) &&
+        !p26State.tryEnterGuiding(2);
+
+    // 再生許可要求を模擬する。
+    p26State.playSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool p26GuidingPrepared =
+        !p26State.tryEnterPlaying(1, true, true) &&
+        p26State.tryEnterGuiding(1);
+
+    const bool p26GuidingRejected =
+        !p26State.tryEnterPlaying(0, true, true) &&
+        !p26State.tryEnterPlaying(2, true, true) &&
+        !p26State.tryEnterPlaying(1, false, true) &&
+        !p26State.tryEnterPlaying(1, true, false) &&
+        !p26State.tryEnterStoppingByRequest(1) &&
+        !p26State.tryEnterStoppingByCompletion(1, true) &&
+        !p26State.tryEnterStoppingFromFault(1, true);
+
+    // 不一致の再生許可番号を模擬する。
+    p26State.playSession.store(
+        2, std::memory_order_seq_cst);
+
+    const bool p26MismatchRejected =
+        !p26State.tryEnterPlaying(1, true, true) &&
+        p26State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Guiding;
+
+    // 正しい再生許可番号を模擬する。
+    p26State.playSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool p26PlayingRejected =
+        p26State.tryEnterPlaying(1, true, true) &&
+        !p26State.tryEnterStoppingByCompletion(0, true) &&
+        !p26State.tryEnterStoppingByCompletion(2, true) &&
+        !p26State.tryEnterStoppingByCompletion(1, false) &&
+        !p26State.tryEnterStoppingByRequest(1) &&
+        !p26State.tryEnterStoppingFromFault(1, true) &&
+        p26State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Playing &&
+        !p26State.tryReleaseData() &&
+        !p26State.canModifyData();
+
+    const bool passed26 =
+        p26UnpublishedRejected &&
+        p26IdleRejected &&
+        p26GuidingPrepared &&
+        p26GuidingRejected &&
+        p26MismatchRejected &&
+        p26PlayingRejected;
+
+    fprintf(stderr, "P26 Invalid progress transitions: %s\n",
+        passed26 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -6160,7 +6625,11 @@ static bool testPrepareReplayData()
         passed19 &&
         passed20 &&
         passed21 &&
-        passed22;
+        passed22 &&
+        passed23 &&
+        passed24 &&
+        passed25 &&
+        passed26;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
