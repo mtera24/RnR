@@ -202,6 +202,122 @@ struct ReplayStateManagement
         return true;
     }
 
+    // 公開済みセッションの開始要求を発行する。
+    // メインスレッド専用。
+    bool tryRequestStart(uint64_t session, bool startPermitted)
+    {
+        if (dataLifetime != ReplayDataLifetime::Published ||
+            !startPermitted || session == 0)
+        {
+            return false;
+        }
+
+        // 公開セッション番号との一致を確認する。
+        if (publishedSession.load(
+            std::memory_order_seq_cst) != session)
+        {
+            return false;
+        }
+
+        // 停止要求済みのセッションは開始しない。
+        if (stopSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        // 参照終了通知済みのセッションは開始しない。
+        if (releasedSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        // 開始要求の重複発行を禁止する。
+        if (startSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        startSession.store(
+            session, std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 公開済みセッションの停止要求を発行する。
+    // メインスレッド専用。
+    bool tryRequestStop(uint64_t session)
+    {
+        if (dataLifetime != ReplayDataLifetime::Published &&
+            dataLifetime != ReplayDataLifetime::Quarantined)
+        {
+            return false;
+        }
+
+        if (session == 0 ||
+            publishedSession.load(
+                std::memory_order_seq_cst) != session)
+        {
+            return false;
+        }
+
+        // 参照終了通知済みのセッションは対象外とする。
+        if (releasedSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        // 停止要求済みの場合は重複発行しない。
+        if (stopSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        stopSession.store(
+            session, std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 該当セッションに未処理の停止要求があるか判定する。
+    // サーボスレッド側で使用する予定。
+    bool hasPendingStopRequest(uint64_t session) const
+    {
+        return session != 0 &&
+            publishedSession.load(
+                std::memory_order_seq_cst) == session &&
+            releasedSession.load(
+                std::memory_order_seq_cst) == 0 &&
+            stopSession.load(
+                std::memory_order_seq_cst) == session;
+    }
+
+    // 該当セッションに受理可能な開始要求があるか判定する。
+    // サーボスレッド側で使用する予定。
+    bool hasPendingStartRequest(uint64_t session) const
+    {
+        if (session == 0 ||
+            publishedSession.load(
+                std::memory_order_seq_cst) != session ||
+            releasedSession.load(
+                std::memory_order_seq_cst) != 0 ||
+            progress.load(
+                std::memory_order_seq_cst) != ReplayProgress::Idle ||
+            startSession.load(
+                std::memory_order_seq_cst) != session)
+        {
+            return false;
+        }
+
+        // 停止要求を開始要求より優先する。
+        return stopSession.load(
+            std::memory_order_seq_cst) == 0;
+    }
+
     // 該当セッションの参照終了を確認して凍結を解除する。
     // メインスレッド専用。
     bool tryReleaseData()
@@ -5445,6 +5561,200 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P17 Replay data quarantine transition: %s\n",
         passed17 ? "PASS" : "FAIL");
 
+    // P18: 開始要求の正常系・異常系。
+    ReplayStateManagement startTestState;
+
+    // 未公開状態での開始要求を拒否する。
+    const bool unpublishedStartRejected =
+        !startTestState.tryRequestStart(1, true) &&
+        !startTestState.hasPendingStartRequest(1) &&
+        startTestState.canModifyData();
+
+    // データ公開だけでは開始要求は成立しない。
+    const bool publicationOnly =
+        startTestState.tryPublishData(true) &&
+        !startTestState.hasPendingStartRequest(1) &&
+        !startTestState.canModifyData() &&
+        startTestState.progress.load(
+            std::memory_order_seq_cst) == ReplayProgress::Idle;
+
+    // 無効な番号と開始許可のない要求を拒否する。
+    const bool invalidStartRejected =
+        !startTestState.tryRequestStart(0, true) &&
+        !startTestState.tryRequestStart(2, true) &&
+        !startTestState.tryRequestStart(1, false) &&
+        startTestState.startSession.load(
+            std::memory_order_seq_cst) == 0;
+
+    // 正しい番号と開始許可による要求を受理する。
+    const bool validStartAccepted =
+        startTestState.tryRequestStart(1, true) &&
+        startTestState.hasPendingStartRequest(1) &&
+        !startTestState.hasPendingStartRequest(0) &&
+        !startTestState.hasPendingStartRequest(2) &&
+        !startTestState.canModifyData() &&
+        startTestState.progress.load(
+            std::memory_order_seq_cst) == ReplayProgress::Idle;
+
+    // 重複要求を拒否する。
+    const bool duplicateStartRejected =
+        !startTestState.tryRequestStart(1, true) &&
+        startTestState.hasPendingStartRequest(1);
+
+    // 隔離状態での新規開始要求を拒否する。
+    ReplayStateManagement quarantineStartState;
+
+    const bool quarantinedStartRejected =
+        quarantineStartState.tryPublishData(true) &&
+        quarantineStartState.tryQuarantineData() &&
+        !quarantineStartState.tryRequestStart(1, true) &&
+        !quarantineStartState.hasPendingStartRequest(1) &&
+        !quarantineStartState.canModifyData();
+
+    const bool passed18 =
+        unpublishedStartRejected &&
+        publicationOnly &&
+        invalidStartRejected &&
+        validStartAccepted &&
+        duplicateStartRejected &&
+        quarantinedStartRejected;
+
+    fprintf(stderr, "P18 Replay start request: %s\n",
+        passed18 ? "PASS" : "FAIL");
+
+    // P19: 停止要求の正常系・異常系。
+    ReplayStateManagement stopTestState;
+
+    // 未公開状態での停止要求を拒否する。
+    const bool unpublishedStopRejected =
+        !stopTestState.tryRequestStop(1) &&
+        !stopTestState.hasPendingStopRequest(1) &&
+        stopTestState.canModifyData();
+
+    const bool stopTestPublished =
+        stopTestState.tryPublishData(true) &&
+        !stopTestState.hasPendingStopRequest(1);
+
+    // 無効なセッション番号による停止要求を拒否する。
+    const bool invalidStopRejected =
+        !stopTestState.tryRequestStop(0) &&
+        !stopTestState.tryRequestStop(2) &&
+        stopTestState.stopSession.load(
+            std::memory_order_seq_cst) == 0;
+
+    // 開始要求前でも停止要求を受理する。
+    const bool validStopAccepted =
+        stopTestState.tryRequestStop(1) &&
+        stopTestState.hasPendingStopRequest(1) &&
+        !stopTestState.hasPendingStopRequest(0) &&
+        !stopTestState.hasPendingStopRequest(2) &&
+        !stopTestState.canModifyData() &&
+        stopTestState.progress.load(
+            std::memory_order_seq_cst) == ReplayProgress::Idle;
+
+    // 重複要求を拒否し、既存の停止要求を維持する。
+    const bool duplicateStopRejected =
+        !stopTestState.tryRequestStop(1) &&
+        stopTestState.hasPendingStopRequest(1);
+
+    // 停止要求だけでは凍結を解除しない。
+    const bool stopOnlyReleaseRejected =
+        !stopTestState.tryReleaseData() &&
+        !stopTestState.canModifyData();
+
+    // 隔離状態でも停止要求を受理する。
+    ReplayStateManagement quarantineStopState;
+
+    const bool quarantinedStopAccepted =
+        quarantineStopState.tryPublishData(true) &&
+        quarantineStopState.tryQuarantineData() &&
+        quarantineStopState.tryRequestStop(1) &&
+        quarantineStopState.hasPendingStopRequest(1) &&
+        !quarantineStopState.canModifyData();
+
+    const bool passed19 =
+        unpublishedStopRejected &&
+        stopTestPublished &&
+        invalidStopRejected &&
+        validStopAccepted &&
+        duplicateStopRejected &&
+        stopOnlyReleaseRejected &&
+        quarantinedStopAccepted;
+
+    fprintf(stderr, "P19 Replay stop request: %s\n",
+        passed19 ? "PASS" : "FAIL");
+
+    // P20: 停止要求の優先と再開防止。
+    ReplayStateManagement stopFirstState;
+
+    // 開始要求前に停止要求を発行する。
+    const bool stopFirstAccepted =
+        stopFirstState.tryPublishData(true) &&
+        stopFirstState.tryRequestStop(1);
+
+    // 停止要求後の開始要求を拒否する。
+    const bool startAfterStopRejected =
+        !stopFirstState.tryRequestStart(1, true) &&
+        !stopFirstState.hasPendingStartRequest(1) &&
+        stopFirstState.hasPendingStopRequest(1) &&
+        !stopFirstState.canModifyData();
+
+    // 開始要求後に停止要求を発行する。
+    ReplayStateManagement startFirstState;
+
+    const bool startFirstAccepted =
+        startFirstState.tryPublishData(true) &&
+        startFirstState.tryRequestStart(1, true) &&
+        startFirstState.hasPendingStartRequest(1);
+
+    // 両方の要求が存在する場合は停止要求を優先する。
+    const bool stopPriorityConfirmed =
+        startFirstState.tryRequestStop(1) &&
+        startFirstState.startSession.load(
+            std::memory_order_seq_cst) == 1 &&
+        startFirstState.stopSession.load(
+            std::memory_order_seq_cst) == 1 &&
+        startFirstState.hasPendingStopRequest(1) &&
+        !startFirstState.hasPendingStartRequest(1) &&
+        !startFirstState.canModifyData();
+
+    // 停止要求後も参照終了までは凍結を維持する。
+    const bool frozenUntilRelease =
+        !startFirstState.tryReleaseData() &&
+        !startFirstState.canModifyData();
+
+    // 正しいセッションの参照終了通知を模擬する。
+    startFirstState.releasedSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool releasedRequestsRejected =
+        !startFirstState.hasPendingStartRequest(1) &&
+        !startFirstState.hasPendingStopRequest(1) &&
+        !startFirstState.tryRequestStart(1, true) &&
+        !startFirstState.tryRequestStop(1) &&
+        !startFirstState.canModifyData();
+
+    // 凍結解除後も終了済みセッションを再開しない。
+    const bool closedSessionRejected =
+        startFirstState.tryReleaseData() &&
+        startFirstState.canModifyData() &&
+        !startFirstState.tryRequestStart(1, true) &&
+        !startFirstState.tryRequestStop(1) &&
+        !startFirstState.hasPendingStartRequest(1) &&
+        !startFirstState.hasPendingStopRequest(1);
+
+    const bool passed20 =
+        stopFirstAccepted &&
+        startAfterStopRejected &&
+        startFirstAccepted &&
+        stopPriorityConfirmed &&
+        frozenUntilRelease &&
+        releasedRequestsRejected &&
+        closedSessionRejected;
+
+    fprintf(stderr, "P20 Replay stop priority: %s\n",
+        passed20 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -5642,7 +5952,10 @@ static bool testPrepareReplayData()
         passed14 &&
         passed15 &&
         passed16 &&
-        passed17;
+        passed17 &&
+        passed18 &&
+        passed19 &&
+        passed20;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
