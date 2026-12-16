@@ -246,6 +246,41 @@ struct ReplayStateManagement
         return true;
     }
 
+    // 利用者の明示的な許可に基づいて再生要求を発行する。
+    // メインスレッド専用。
+    bool tryRequestPlay(
+        uint64_t session,
+        bool userPermitted)
+    {
+        if (dataLifetime != ReplayDataLifetime::Published ||
+            session == 0 ||
+            !userPermitted)
+        {
+            return false;
+        }
+
+        if (publishedSession.load(
+            std::memory_order_seq_cst) != session ||
+            startSession.load(
+                std::memory_order_seq_cst) != session ||
+            progress.load(
+                std::memory_order_seq_cst) != ReplayProgress::Guiding ||
+            releasedSession.load(
+                std::memory_order_seq_cst) != 0 ||
+            playSession.load(
+                std::memory_order_seq_cst) != 0 ||
+            stopSession.load(
+                std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        playSession.store(
+            session, std::memory_order_seq_cst);
+
+        return true;
+    }
+
     // 公開済みセッションの停止要求を発行する。
     // メインスレッド専用。
     bool tryRequestStop(uint64_t session)
@@ -6423,6 +6458,122 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P26 Invalid progress transitions: %s\n",
         passed26 ? "PASS" : "FAIL");
 
+    // P27: 利用者による再生許可要求の管理。
+    ReplayStateManagement p27State;
+
+    const bool p27UnpublishedRejected =
+        !p27State.tryRequestPlay(1, true);
+
+    const bool p27IdleRejected =
+        p27State.tryPublishData(true) &&
+        !p27State.tryRequestPlay(1, true) &&
+        p27State.tryRequestStart(1, true) &&
+        !p27State.tryRequestPlay(1, true);
+
+    const bool p27GuidingPrepared =
+        p27State.tryEnterGuiding(1);
+
+    const bool p27InvalidRejected =
+        !p27State.tryRequestPlay(0, true) &&
+        !p27State.tryRequestPlay(2, true) &&
+        !p27State.tryRequestPlay(1, false) &&
+        p27State.playSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        !p27State.tryEnterPlaying(1, true, true);
+
+    const bool p27PermissionAccepted =
+        p27State.tryRequestPlay(1, true) &&
+        p27State.playSession.load(
+            std::memory_order_seq_cst) == 1 &&
+        p27State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Guiding &&
+        !p27State.tryRequestPlay(1, true) &&
+        !p27State.tryEnterPlaying(1, false, true) &&
+        !p27State.tryEnterPlaying(1, true, false) &&
+        !p27State.canModifyData();
+
+    const bool p27PlayingAccepted =
+        p27State.tryEnterPlaying(1, true, true) &&
+        !p27State.tryRequestPlay(1, true) &&
+        p27State.tryEnterStoppingByCompletion(1, true) &&
+        !p27State.tryRequestPlay(1, true) &&
+        p27State.tryNotifyReleased(1, true) &&
+        !p27State.tryRequestPlay(1, true) &&
+        p27State.tryReleaseData() &&
+        !p27State.tryRequestPlay(1, true);
+
+    const bool passed27 =
+        p27UnpublishedRejected &&
+        p27IdleRejected &&
+        p27GuidingPrepared &&
+        p27InvalidRejected &&
+        p27PermissionAccepted &&
+        p27PlayingAccepted;
+
+    fprintf(stderr, "P27 Replay play permission request: %s\n",
+        passed27 ? "PASS" : "FAIL");
+
+    // P28: 再生許可要求に対する停止要求の優先と安全性。
+    ReplayStateManagement p28StopFirstState;
+
+    const bool p28StopFirst =
+        p28StopFirstState.tryPublishData(true) &&
+        p28StopFirstState.tryRequestStart(1, true) &&
+        p28StopFirstState.tryEnterGuiding(1) &&
+        p28StopFirstState.tryRequestStop(1) &&
+        !p28StopFirstState.tryRequestPlay(1, true) &&
+        p28StopFirstState.playSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        !p28StopFirstState.tryEnterPlaying(1, true, true) &&
+        p28StopFirstState.tryEnterStoppingByRequest(1) &&
+        !p28StopFirstState.canModifyData();
+
+    ReplayStateManagement p28PlayFirstState;
+
+    const bool p28PlayFirst =
+        p28PlayFirstState.tryPublishData(true) &&
+        p28PlayFirstState.tryRequestStart(1, true) &&
+        p28PlayFirstState.tryEnterGuiding(1) &&
+        p28PlayFirstState.tryRequestPlay(1, true) &&
+        p28PlayFirstState.tryRequestStop(1) &&
+        !p28PlayFirstState.tryEnterPlaying(1, true, true) &&
+        p28PlayFirstState.tryEnterStoppingByRequest(1) &&
+        !p28PlayFirstState.tryRequestPlay(1, true) &&
+        !p28PlayFirstState.canModifyData();
+
+    ReplayStateManagement p28QuarantineState;
+
+    const bool p28QuarantineProtected =
+        p28QuarantineState.tryPublishData(true) &&
+        p28QuarantineState.tryRequestStart(1, true) &&
+        p28QuarantineState.tryEnterGuiding(1) &&
+        p28QuarantineState.tryQuarantineData() &&
+        !p28QuarantineState.tryRequestPlay(1, true) &&
+        p28QuarantineState.playSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        !p28QuarantineState.canModifyData();
+
+    ReplayStateManagement p28FaultState;
+
+    const bool p28FaultProtected =
+        p28FaultState.tryPublishData(true) &&
+        p28FaultState.tryRequestStart(1, true) &&
+        p28FaultState.tryEnterGuiding(1) &&
+        p28FaultState.tryEnterFault(1, true) &&
+        !p28FaultState.tryRequestPlay(1, true) &&
+        !p28FaultState.tryEnterPlaying(1, true, true) &&
+        !p28FaultState.canModifyData();
+
+    const bool passed28 =
+        p28StopFirst &&
+        p28PlayFirst &&
+        p28QuarantineProtected &&
+        p28FaultProtected;
+
+    fprintf(stderr, "P28 Replay play permission safety: %s\n",
+        passed28 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -6629,7 +6780,9 @@ static bool testPrepareReplayData()
         passed23 &&
         passed24 &&
         passed25 &&
-        passed26;
+        passed26 &&
+        passed27 &&
+        passed28;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
