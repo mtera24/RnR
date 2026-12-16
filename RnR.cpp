@@ -36,6 +36,7 @@ Description:
 #include <cstdint>
 #include <new>
 #include <optional>
+#include <atomic>
 
 // CSVファイルの読み込み・文字列解析
 #include <fstream>
@@ -134,6 +135,47 @@ static std::vector<MotionSample> rawData;
 // 安全性検査および必要なリサンプリングを経て
 // Replayに使用する運動データ
 static std::vector<MotionSample> replayData;
+
+// Replay状態管理（実機制御には未接続）。
+enum class ReplayDataLifetime
+{
+    Unpublished,
+    Published,
+    Quarantined
+};
+
+enum class ReplayProgress
+{
+    Idle,
+    Guiding,
+    Playing,
+    Stopping,
+    Stopped,
+    Fault
+};
+
+struct ReplayStateManagement
+{
+     // メインスレッド専用。
+        ReplayDataLifetime dataLifetime =
+        ReplayDataLifetime::Unpublished;
+
+    // メインスレッドが書き込む。
+    std::atomic<uint64_t> publishedSession{0};
+    std::atomic<uint64_t> startSession{0};
+    std::atomic<uint64_t> playSession{0};
+    std::atomic<uint64_t> stopSession{0};
+
+    // サーボスレッドが書き込む。
+    std::atomic<uint64_t> releasedSession{0};
+    std::atomic<ReplayProgress> progress{
+        ReplayProgress::Idle
+    };
+};
+
+// すべてのatomic操作にmemory_order_seq_cstを使用する。
+// 実機Replay制御への接続は行わない。
+static ReplayStateManagement replayState;
 
 
 static bool ReplayMode = false;
@@ -5115,6 +5157,29 @@ static bool prepareReplayData(
 // 全試験に合格した場合のみtrueを返す。
 static bool testPrepareReplayData()
 {
+    // P13: Replay状態管理機構の初期状態を検証する。
+    const bool passed13 =
+        replayState.dataLifetime ==
+        ReplayDataLifetime::Unpublished &&
+        replayState.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Idle &&
+        replayState.publishedSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        replayState.startSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        replayState.playSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        replayState.stopSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        replayState.releasedSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        !ReplayDataValidated &&
+        !ReplayReady;
+
+    fprintf(stderr, "P13 Initial Replay state: %s\n",
+        passed13 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -5307,7 +5372,8 @@ static bool testPrepareReplayData()
         passed09 &&
         passed10 &&
         passed11 &&
-        passed12;
+        passed12 &&
+        passed13;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
