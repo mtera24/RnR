@@ -179,6 +179,66 @@ struct ReplayStateManagement
         return dataLifetime ==
             ReplayDataLifetime::Unpublished;
     }
+
+    // 安全性検査に合格した未公開データを公開状態にする。
+    // メインスレッド専用。
+    bool tryPublishData(bool dataValidated)
+    {
+        if (!canModifyData() || !dataValidated)
+        {
+            return false;
+        }
+
+        // 現段階では1プロセスにつき1回の公開に限定する。
+        if (publishedSession.load(std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        // データを凍結してからセッション番号を公開する。
+        dataLifetime = ReplayDataLifetime::Published;
+        publishedSession.store(1, std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 該当セッションの参照終了を確認して凍結を解除する。
+    // メインスレッド専用。
+    bool tryReleaseData()
+    {
+        if (dataLifetime != ReplayDataLifetime::Published &&
+            dataLifetime != ReplayDataLifetime::Quarantined)
+        {
+            return false;
+        }
+
+        const uint64_t published =
+            publishedSession.load(std::memory_order_seq_cst);
+
+        const uint64_t released =
+            releasedSession.load(std::memory_order_seq_cst);
+
+        if (published == 0 || published != released)
+        {
+            return false;
+        }
+
+        dataLifetime = ReplayDataLifetime::Unpublished;
+        return true;
+    }
+
+    // 参照終了を確認できない公開済みデータを隔離する。
+    // メインスレッド専用。
+    bool tryQuarantineData()
+    {
+        if (dataLifetime != ReplayDataLifetime::Published)
+        {
+            return false;
+        }
+
+        dataLifetime = ReplayDataLifetime::Quarantined;
+        return true;
+    }
 };
 
 // すべてのatomic操作にmemory_order_seq_cstを使用する。
@@ -5215,6 +5275,176 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P14 Replay data modification guard: %s\n",
         passed14 ? "PASS" : "FAIL");
 
+    // P15: データ公開時の正常遷移と不正遷移の拒否。
+    ReplayStateManagement publishState;
+
+    // 安全性検査不合格時は公開を拒否する。
+    const bool invalidPublishRejected =
+        !publishState.tryPublishData(false) &&
+        publishState.canModifyData();
+
+    // 安全性検査合格時は公開を許可する。
+    const bool validPublishAccepted =
+        publishState.tryPublishData(true) &&
+        publishState.dataLifetime ==
+        ReplayDataLifetime::Published &&
+        !publishState.canModifyData();
+
+    // 公開済みデータの再公開を拒否する。
+    const bool duplicatePublishRejected =
+        !publishState.tryPublishData(true) &&
+        publishState.dataLifetime ==
+        ReplayDataLifetime::Published &&
+        !publishState.canModifyData();
+
+    // 隔離状態からの公開を拒否する。
+    ReplayStateManagement quarantineState;
+    quarantineState.dataLifetime =
+        ReplayDataLifetime::Quarantined;
+
+    const bool quarantinedPublishRejected =
+        !quarantineState.tryPublishData(true) &&
+        quarantineState.dataLifetime ==
+        ReplayDataLifetime::Quarantined &&
+        !quarantineState.canModifyData();
+
+    const bool passed15 =
+        invalidPublishRejected &&
+        validPublishAccepted &&
+        duplicatePublishRejected &&
+        quarantinedPublishRejected;
+
+    fprintf(stderr, "P15 Replay data publication transition: %s\n",
+        passed15 ? "PASS" : "FAIL");
+
+    // P16: 参照終了確認に基づく凍結解除。
+    ReplayStateManagement releaseState;
+
+    // 未公開状態からの解除を拒否する。
+    const bool unpublishedReleaseRejected =
+        !releaseState.tryReleaseData() &&
+        releaseState.canModifyData();
+
+    // 正常に公開する。
+    const bool releaseTestPublished =
+        releaseState.tryPublishData(true) &&
+        releaseState.publishedSession.load(
+            std::memory_order_seq_cst) == 1;
+
+    // 参照終了通知がない場合は解除を拒否する。
+    const bool unconfirmedReleaseRejected =
+        !releaseState.tryReleaseData() &&
+        releaseState.dataLifetime ==
+        ReplayDataLifetime::Published &&
+        !releaseState.canModifyData();
+
+    // 異なるセッションの参照終了通知を模擬する。
+    releaseState.releasedSession.store(
+        2, std::memory_order_seq_cst);
+
+    const bool mismatchedReleaseRejected =
+        !releaseState.tryReleaseData() &&
+        releaseState.dataLifetime ==
+        ReplayDataLifetime::Published &&
+        !releaseState.canModifyData();
+
+    // 正しいセッションの参照終了通知を模擬する。
+    releaseState.releasedSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool matchingReleaseAccepted =
+        releaseState.tryReleaseData() &&
+        releaseState.canModifyData();
+
+    // 凍結解除後も同一プロセス内の再公開を拒否する。
+    const bool republishRejected =
+        !releaseState.tryPublishData(true) &&
+        releaseState.canModifyData() &&
+        releaseState.publishedSession.load(
+            std::memory_order_seq_cst) == 1;
+
+    const bool passed16 =
+        unpublishedReleaseRejected &&
+        releaseTestPublished &&
+        unconfirmedReleaseRejected &&
+        mismatchedReleaseRejected &&
+        matchingReleaseAccepted &&
+        republishRejected;
+
+    fprintf(stderr, "P16 Replay data release transition: %s\n",
+        passed16 ? "PASS" : "FAIL");
+
+    // P17: 隔離状態への遷移と参照終了確認による復帰。
+    ReplayStateManagement isolationState;
+
+    // 未公開状態からの隔離を拒否する。
+    const bool unpublishedQuarantineRejected =
+        !isolationState.tryQuarantineData() &&
+        isolationState.canModifyData();
+
+    // 正常に公開する。
+    const bool isolationTestPublished =
+        isolationState.tryPublishData(true);
+
+    // 公開済みデータを隔離する。
+    const bool quarantineAccepted =
+        isolationState.tryQuarantineData() &&
+        isolationState.dataLifetime ==
+        ReplayDataLifetime::Quarantined &&
+        !isolationState.canModifyData();
+
+    // 重複隔離を拒否する。
+    const bool duplicateQuarantineRejected =
+        !isolationState.tryQuarantineData() &&
+        isolationState.dataLifetime ==
+        ReplayDataLifetime::Quarantined &&
+        !isolationState.canModifyData();
+
+    // 隔離中の再公開を拒否する。
+    const bool isolationPublishRejected =
+        !isolationState.tryPublishData(true) &&
+        isolationState.dataLifetime ==
+        ReplayDataLifetime::Quarantined &&
+        !isolationState.canModifyData();
+
+    // 参照終了未確認時は隔離を維持する。
+    const bool isolationReleaseRejected =
+        !isolationState.tryReleaseData() &&
+        isolationState.dataLifetime ==
+        ReplayDataLifetime::Quarantined &&
+        !isolationState.canModifyData();
+
+    // 異なるセッションの参照終了通知を模擬する。
+    isolationState.releasedSession.store(
+        2, std::memory_order_seq_cst);
+
+    const bool isolationMismatchRejected =
+        !isolationState.tryReleaseData() &&
+        isolationState.dataLifetime ==
+        ReplayDataLifetime::Quarantined &&
+        !isolationState.canModifyData();
+
+    // 正しいセッションの参照終了通知を模擬する。
+    isolationState.releasedSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool isolationReleaseAccepted =
+        isolationState.tryReleaseData() &&
+        isolationState.canModifyData();
+
+    const bool passed17 =
+        unpublishedQuarantineRejected &&
+        isolationTestPublished &&
+        quarantineAccepted &&
+        duplicateQuarantineRejected &&
+        isolationPublishRejected &&
+        isolationReleaseRejected &&
+        isolationMismatchRejected &&
+        isolationReleaseAccepted;
+
+    fprintf(stderr, "P17 Replay data quarantine transition: %s\n",
+        passed17 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -5409,7 +5639,10 @@ static bool testPrepareReplayData()
         passed11 &&
         passed12 &&
         passed13 &&
-        passed14;
+        passed14 &&
+        passed15 &&
+        passed16 &&
+        passed17;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
