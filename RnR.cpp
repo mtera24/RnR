@@ -169,8 +169,16 @@ struct ReplayStateManagement
     // サーボスレッドが書き込む。
     std::atomic<uint64_t> releasedSession{0};
     std::atomic<ReplayProgress> progress{
-        ReplayProgress::Idle
+    ReplayProgress::Idle
     };
+
+    // Replayデータの変更が許可されているかを判定する。
+    // メインスレッド専用。
+    bool canModifyData() const
+    {
+        return dataLifetime ==
+            ReplayDataLifetime::Unpublished;
+    }
 };
 
 // すべてのatomic操作にmemory_order_seq_cstを使用する。
@@ -5180,6 +5188,33 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P13 Initial Replay state: %s\n",
         passed13 ? "PASS" : "FAIL");
 
+    // P14: データ寿命状態に応じた変更可否を検証する。
+    // 実機制御用の状態に影響しない独立した試験用変数を使用する。
+    ReplayStateManagement testState;
+
+    const bool unpublishedModifiable =
+        testState.canModifyData();
+
+    testState.dataLifetime =
+        ReplayDataLifetime::Published;
+
+    const bool publishedProtected =
+        !testState.canModifyData();
+
+    testState.dataLifetime =
+        ReplayDataLifetime::Quarantined;
+
+    const bool quarantinedProtected =
+        !testState.canModifyData();
+
+    const bool passed14 =
+        unpublishedModifiable &&
+        publishedProtected &&
+        quarantinedProtected;
+
+    fprintf(stderr, "P14 Replay data modification guard: %s\n",
+        passed14 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -5373,7 +5408,8 @@ static bool testPrepareReplayData()
         passed10 &&
         passed11 &&
         passed12 &&
-        passed13;
+        passed13 &&
+        passed14;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
