@@ -319,6 +319,50 @@ struct ReplayStateManagement
             std::memory_order_seq_cst) == 0;
     }
 
+    // 該当セッションの参照終了を通知する。
+    // サーボスレッド専用。
+    bool tryNotifyReleased(
+        uint64_t session,
+        bool referencesEndedAndSessionClosed)
+    {
+        if (session == 0 ||
+            !referencesEndedAndSessionClosed)
+        {
+            return false;
+        }
+
+        // 公開セッション番号との一致を確認する。
+        if (publishedSession.load(
+            std::memory_order_seq_cst) != session)
+        {
+            return false;
+        }
+
+        // 通知の重複発行および上書きを禁止する。
+        if (releasedSession.load(
+            std::memory_order_seq_cst) != 0)
+        {
+            return false;
+        }
+
+        // 停止処理中のみ参照終了通知を許可する。
+        if (progress.load(
+            std::memory_order_seq_cst) != ReplayProgress::Stopping)
+        {
+            return false;
+        }
+
+        // 参照終了状態を確定してから通知する。
+        progress.store(
+            ReplayProgress::Stopped,
+            std::memory_order_seq_cst);
+
+        releasedSession.store(
+            session, std::memory_order_seq_cst);
+
+        return true;
+    }
+
     // 該当セッションの参照終了を確認して凍結を解除する。
     // メインスレッド専用。
     bool tryReleaseData()
@@ -5847,6 +5891,73 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P21 Mismatched release notification: %s\n",
         passed21 ? "PASS" : "FAIL");
 
+    // P22: 参照終了通知の発行条件とデータ寿命管理。
+    ReplayStateManagement p22State;
+
+    const bool p22UnpublishedRejected =
+        !p22State.tryNotifyReleased(1, true);
+
+    const bool p22Prepared =
+        p22State.tryPublishData(true) &&
+        p22State.tryRequestStop(1);
+
+    // Idle状態では通知を拒否する。
+    const bool p22IdleRejected =
+        !p22State.tryNotifyReleased(1, true);
+
+    // 停止処理への遷移を模擬する。
+    p22State.progress.store(
+        ReplayProgress::Stopping,
+        std::memory_order_seq_cst);
+
+    // 不正な番号と参照終了未確認を拒否する。
+    const bool p22InvalidRejected =
+        !p22State.tryNotifyReleased(0, true) &&
+        !p22State.tryNotifyReleased(2, true) &&
+        !p22State.tryNotifyReleased(1, false) &&
+        p22State.releasedSession.load(
+            std::memory_order_seq_cst) == 0 &&
+        p22State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopping &&
+        !p22State.tryReleaseData() &&
+        !p22State.canModifyData();
+
+    // 正しい参照終了通知を発行する。
+    const bool p22NotificationAccepted =
+        p22State.tryNotifyReleased(1, true) &&
+        p22State.progress.load(
+            std::memory_order_seq_cst) ==
+        ReplayProgress::Stopped &&
+        p22State.releasedSession.load(
+            std::memory_order_seq_cst) == 1 &&
+        !p22State.canModifyData();
+
+    // 重複通知と再開始を拒否する。
+    const bool p22ClosedProtected =
+        !p22State.tryNotifyReleased(1, true) &&
+        !p22State.tryRequestStart(1, true) &&
+        !p22State.hasPendingStartRequest(1) &&
+        !p22State.hasPendingStopRequest(1);
+
+    // メイン側で通知を確認して凍結を解除する。
+    const bool p22ReleaseAccepted =
+        p22State.tryReleaseData() &&
+        p22State.canModifyData() &&
+        !p22State.tryPublishData(true);
+
+    const bool passed22 =
+        p22UnpublishedRejected &&
+        p22Prepared &&
+        p22IdleRejected &&
+        p22InvalidRejected &&
+        p22NotificationAccepted &&
+        p22ClosedProtected &&
+        p22ReleaseAccepted;
+
+    fprintf(stderr, "P22 Replay release notification: %s\n",
+        passed22 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -6048,7 +6159,8 @@ static bool testPrepareReplayData()
         passed18 &&
         passed19 &&
         passed20 &&
-        passed21;
+        passed21 &&
+        passed22;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
