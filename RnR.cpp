@@ -263,9 +263,10 @@ struct ReplayStateManagement
             return false;
         }
 
-        // 参照終了通知済みのセッションは対象外とする。
+        // 該当セッションの参照終了確認後は停止要求を発行しない。
+        // 不一致の参照終了通知は停止要求を妨げない。
         if (releasedSession.load(
-            std::memory_order_seq_cst) != 0)
+            std::memory_order_seq_cst) == session)
         {
             return false;
         }
@@ -283,7 +284,7 @@ struct ReplayStateManagement
         return true;
     }
 
-    // 該当セッションに未処理の停止要求があるか判定する。
+    // 該当セッションの参照終了前に停止要求が存在するか判定する。
     // サーボスレッド側で使用する予定。
     bool hasPendingStopRequest(uint64_t session) const
     {
@@ -291,7 +292,7 @@ struct ReplayStateManagement
             publishedSession.load(
                 std::memory_order_seq_cst) == session &&
             releasedSession.load(
-                std::memory_order_seq_cst) == 0 &&
+                std::memory_order_seq_cst) != session &&
             stopSession.load(
                 std::memory_order_seq_cst) == session;
     }
@@ -5755,6 +5756,97 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P20 Replay stop priority: %s\n",
         passed20 ? "PASS" : "FAIL");
 
+    // P21: 不一致の参照終了通知に対する安全性。
+    ReplayStateManagement mismatchState;
+
+    const bool mismatchPublished =
+        mismatchState.tryPublishData(true);
+
+    // 不一致の参照終了通知を模擬する。
+    mismatchState.releasedSession.store(
+        2, std::memory_order_seq_cst);
+
+    // 不正な通知による開始と凍結解除を拒否する。
+    const bool mismatchStartRejected =
+        !mismatchState.tryRequestStart(1, true) &&
+        !mismatchState.hasPendingStartRequest(1) &&
+        !mismatchState.tryReleaseData() &&
+        !mismatchState.canModifyData();
+
+    // 不一致の通知があっても停止要求を発行・検出する。
+    const bool mismatchStopAccepted =
+        mismatchState.tryRequestStop(1) &&
+        mismatchState.hasPendingStopRequest(1) &&
+        !mismatchState.hasPendingStartRequest(1) &&
+        !mismatchState.canModifyData();
+
+    // 隔離後も停止要求とデータ凍結を維持する。
+    const bool mismatchQuarantineProtected =
+        mismatchState.tryQuarantineData() &&
+        mismatchState.hasPendingStopRequest(1) &&
+        !mismatchState.tryRequestStart(1, true) &&
+        !mismatchState.tryReleaseData() &&
+        !mismatchState.canModifyData();
+
+    // 正しい参照終了通知を模擬する。
+    mismatchState.releasedSession.store(
+        1, std::memory_order_seq_cst);
+
+    const bool p21MatchingReleaseAccepted =
+        !mismatchState.hasPendingStopRequest(1) &&
+        !mismatchState.hasPendingStartRequest(1) &&
+        mismatchState.tryReleaseData() &&
+        mismatchState.canModifyData() &&
+        !mismatchState.tryRequestStart(1, true);
+
+    // 停止要求発行後に不一致の通知が届く場合も検証する。
+    ReplayStateManagement lateMismatchState;
+
+    const bool lateMismatchPrepared =
+        lateMismatchState.tryPublishData(true) &&
+        lateMismatchState.tryRequestStart(1, true) &&
+        lateMismatchState.tryRequestStop(1);
+
+    lateMismatchState.releasedSession.store(
+        2, std::memory_order_seq_cst);
+
+    const bool lateMismatchProtected =
+        lateMismatchState.hasPendingStopRequest(1) &&
+        !lateMismatchState.hasPendingStartRequest(1) &&
+        !lateMismatchState.tryReleaseData() &&
+        !lateMismatchState.canModifyData();
+
+    // 隔離状態で不一致の通知がある場合も停止要求を許可する。
+    ReplayStateManagement quarantineMismatchState;
+
+    const bool quarantineMismatchPrepared =
+        quarantineMismatchState.tryPublishData(true) &&
+        quarantineMismatchState.tryQuarantineData();
+
+    quarantineMismatchState.releasedSession.store(
+        2, std::memory_order_seq_cst);
+
+    const bool quarantineMismatchStopAccepted =
+        quarantineMismatchState.tryRequestStop(1) &&
+        quarantineMismatchState.hasPendingStopRequest(1) &&
+        !quarantineMismatchState.hasPendingStartRequest(1) &&
+        !quarantineMismatchState.tryReleaseData() &&
+        !quarantineMismatchState.canModifyData();
+
+    const bool passed21 =
+        mismatchPublished &&
+        mismatchStartRejected &&
+        mismatchStopAccepted &&
+        mismatchQuarantineProtected &&
+        p21MatchingReleaseAccepted &&
+        lateMismatchPrepared &&
+        lateMismatchProtected &&
+        quarantineMismatchPrepared &&
+        quarantineMismatchStopAccepted;
+
+    fprintf(stderr, "P21 Mismatched release notification: %s\n",
+        passed21 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -5955,7 +6047,8 @@ static bool testPrepareReplayData()
         passed17 &&
         passed18 &&
         passed19 &&
-        passed20;
+        passed20 &&
+        passed21;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
