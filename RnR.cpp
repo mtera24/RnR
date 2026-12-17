@@ -7337,6 +7337,117 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P37 Replay watchdog independence: %s\n",
         passed37 ? "PASS" : "FAIL");
 
+    // P38: メイン側の生存通知停止と異常通知の連携。
+    ReplayWatchdog p38Watchdog;
+    ReplayStateManagement p38State;
+
+    const bool p38Prepared =
+        p38State.tryPublishData(true) &&
+        p38State.tryRequestStart(1, true) &&
+        p38State.tryEnterGuiding(1) &&
+        p38State.tryRequestPlay(1, true) &&
+        p38Watchdog.tryStartMonitoring(1000) &&
+        p38Watchdog.updateMainHeartbeat(1000) &&
+        p38Watchdog.updateServoHeartbeat(1000);
+
+    // サーボ側は動作しているがメイン側が停止した場合。
+    const bool p38FaultDetected =
+        p38Watchdog.updateServoHeartbeat(1100) &&
+        p38Watchdog.checkMainHeartbeat(1100, 100) ==
+        ReplayHeartbeatStatus::TimedOut &&
+        p38State.tryEnterFault(
+            1, true, ReplayFaultCode::MainHeartbeatLost);
+
+    uint64_t p38Session = 0;
+    ReplayFaultCode p38Code = ReplayFaultCode::None;
+
+    const bool p38FaultNotified =
+        p38State.getFaultNotification(p38Session, p38Code) &&
+        p38Session == 1 &&
+        p38Code == ReplayFaultCode::MainHeartbeatLost;
+
+    // 生存通知が再開してもReplayの開始を許可しない。
+    const bool p38RestartBlocked =
+        p38Watchdog.updateMainHeartbeat(1110) &&
+        p38Watchdog.checkMainHeartbeat(1110, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p38State.hasFaultNotification() &&
+        !p38State.tryRequestStart(1, true) &&
+        !p38State.tryRequestPlay(1, true) &&
+        !p38State.tryEnterPlaying(1, true, true);
+
+    // 異常通知後も停止要求を受け付ける。
+    const bool p38StopAccepted =
+        p38State.tryRequestStop(1) &&
+        p38State.hasPendingStopRequest(1) &&
+        p38State.tryEnterStoppingFromFault(1, true) &&
+        !p38State.tryReleaseData() &&
+        !p38State.canModifyData();
+
+    const bool passed38 =
+        p38Prepared &&
+        p38FaultDetected &&
+        p38FaultNotified &&
+        p38RestartBlocked &&
+        p38StopAccepted;
+
+    fprintf(stderr, "P38 Replay watchdog fault safety: %s\n",
+        passed38 ? "PASS" : "FAIL");
+
+    // P39: サーボ側の生存通知停止と停止要求の連携。
+    ReplayWatchdog p39Watchdog;
+    ReplayStateManagement p39State;
+
+    const bool p39Prepared =
+        p39State.tryPublishData(true) &&
+        p39State.tryRequestStart(1, true) &&
+        p39State.tryEnterGuiding(1) &&
+        p39State.tryRequestPlay(1, true) &&
+        p39Watchdog.tryStartMonitoring(1000) &&
+        p39Watchdog.updateMainHeartbeat(1000) &&
+        p39Watchdog.updateServoHeartbeat(1000);
+
+    // メイン側がサーボ側の更新停止を検出する。
+    const bool p39StopRequested =
+        p39Watchdog.updateMainHeartbeat(1100) &&
+        p39Watchdog.checkServoHeartbeat(1100, 100) ==
+        ReplayHeartbeatStatus::TimedOut &&
+        p39State.tryRequestStop(1) &&
+        p39State.hasPendingStopRequest(1);
+
+    // 参照終了が確認できないためデータを隔離する。
+    const bool p39Quarantined =
+        p39State.tryQuarantineData() &&
+        !p39State.canModifyData() &&
+        !p39State.tryReleaseData();
+
+    // サーボ側の生存通知が回復しても停止要求を維持する。
+    const bool p39RestartBlocked =
+        p39Watchdog.updateServoHeartbeat(1110) &&
+        p39Watchdog.checkServoHeartbeat(1110, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p39State.hasPendingStopRequest(1) &&
+        !p39State.tryRequestStart(1, true) &&
+        !p39State.tryRequestPlay(1, true) &&
+        !p39State.tryEnterPlaying(1, true, true);
+
+    // サーボ側が停止要求を処理する。
+    const bool p39Stopping =
+        p39State.tryEnterStoppingByRequest(1) &&
+        p39State.hasPendingStopRequest(1) &&
+        !p39State.canModifyData() &&
+        !p39State.tryReleaseData();
+
+    const bool passed39 =
+        p39Prepared &&
+        p39StopRequested &&
+        p39Quarantined &&
+        p39RestartBlocked &&
+        p39Stopping;
+
+    fprintf(stderr, "P39 Replay watchdog stop safety: %s\n",
+        passed39 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -7554,7 +7665,9 @@ static bool testPrepareReplayData()
         passed34 &&
         passed35 &&
         passed36 &&
-        passed37;
+        passed37 &&
+        passed38 &&
+        passed39;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
