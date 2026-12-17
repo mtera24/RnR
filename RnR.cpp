@@ -154,8 +154,27 @@ enum class ReplayProgress
     Fault
 };
 
+// Replayの異常種別。
+// 具体的な異常判定条件は後続工程で確定する。
+enum class ReplayFaultCode : uint32_t
+{
+    None = 0,
+    Unspecified = 1,
+    DeviceError = 2,
+    MainHeartbeatLost = 3,
+    SafetyViolation = 4
+};
+
 struct ReplayStateManagement
 {
+private:
+    // 上位32ビット：セッション番号。
+    // 下位32ビット：異常種別。
+    // サーボスレッドのみが書き込む。
+    // 最初の異常情報をプロセス終了まで保持する。
+    std::atomic<uint64_t> faultNotification{ 0 };
+
+public:
      // メインスレッド専用。
         ReplayDataLifetime dataLifetime =
         ReplayDataLifetime::Unpublished;
@@ -171,6 +190,32 @@ struct ReplayStateManagement
     std::atomic<ReplayProgress> progress{
     ReplayProgress::Idle
     };
+
+    // 異常通知の有無を確認する。
+// メイン・サーボ両スレッドから使用可能。
+    bool hasFaultNotification() const
+    {
+        return faultNotification.load(
+            std::memory_order_seq_cst) != 0;
+    }
+
+    // セッション番号と異常種別を一括取得する。
+    // メインスレッド側での異常情報取得に使用する。
+    bool getFaultNotification(
+        uint64_t& session,
+        ReplayFaultCode& code) const
+    {
+        const uint64_t notification =
+            faultNotification.load(
+                std::memory_order_seq_cst);
+
+        session = notification >> 32;
+
+        code = static_cast<ReplayFaultCode>(
+            notification & 0xFFFFFFFFULL);
+
+        return notification != 0;
+    }
 
     // Replayデータの変更が許可されているかを判定する。
     // メインスレッド専用。
@@ -207,7 +252,8 @@ struct ReplayStateManagement
     bool tryRequestStart(uint64_t session, bool startPermitted)
     {
         if (dataLifetime != ReplayDataLifetime::Published ||
-            !startPermitted || session == 0)
+            !startPermitted || session == 0 ||
+            hasFaultNotification())
         {
             return false;
         }
@@ -254,7 +300,8 @@ struct ReplayStateManagement
     {
         if (dataLifetime != ReplayDataLifetime::Published ||
             session == 0 ||
-            !userPermitted)
+            !userPermitted ||
+            hasFaultNotification())
         {
             return false;
         }
@@ -349,9 +396,10 @@ struct ReplayStateManagement
             return false;
         }
 
-        // 停止要求を開始要求より優先する。
-        return stopSession.load(
-            std::memory_order_seq_cst) == 0;
+        // 異常通知と停止要求を開始要求より優先する。
+        return !hasFaultNotification() &&
+            stopSession.load(
+                std::memory_order_seq_cst) == 0;
     }
 
     // 有効な開始要求を受理して誘導状態へ移行する。
@@ -424,9 +472,10 @@ struct ReplayStateManagement
             return false;
         }
 
-        // 停止要求を再生許可より優先する。
-        if (stopSession.load(
-            std::memory_order_seq_cst) != 0)
+        // 異常通知と停止要求を再生許可より優先する。
+        if (hasFaultNotification() ||
+            stopSession.load(
+                std::memory_order_seq_cst) != 0)
         {
             return false;
         }
@@ -463,18 +512,29 @@ struct ReplayStateManagement
         return true;
     }
 
-    // 異常検出時に異常状態へ移行する。
+    // 異常情報を通知し、異常状態へ移行する。
     // サーボスレッド専用。
     bool tryEnterFault(
         uint64_t session,
-        bool faultDetected)
+        bool faultDetected,
+        ReplayFaultCode code = ReplayFaultCode::Unspecified)
     {
         if (session == 0 ||
+            session > 0xFFFFFFFFULL ||
             !faultDetected ||
             publishedSession.load(
                 std::memory_order_seq_cst) != session ||
             releasedSession.load(
                 std::memory_order_seq_cst) == session)
+        {
+            return false;
+        }
+
+        // 未定義の異常種別を拒否する。
+        if (code != ReplayFaultCode::Unspecified &&
+            code != ReplayFaultCode::DeviceError &&
+            code != ReplayFaultCode::MainHeartbeatLost &&
+            code != ReplayFaultCode::SafetyViolation)
         {
             return false;
         }
@@ -490,6 +550,19 @@ struct ReplayStateManagement
             return false;
         }
 
+        // 最初の異常情報だけを保持する。
+        if (!hasFaultNotification())
+        {
+            const uint64_t notification =
+                (session << 32) |
+                static_cast<uint32_t>(code);
+
+            faultNotification.store(
+                notification,
+                std::memory_order_seq_cst);
+        }
+
+        // 異常情報を公開してから異常状態へ移行する。
         progress.store(
             ReplayProgress::Fault,
             std::memory_order_seq_cst);
@@ -6574,6 +6647,146 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P28 Replay play permission safety: %s\n",
         passed28 ? "PASS" : "FAIL");
 
+    // P29: 異常情報の通知・取得・保持。
+    ReplayStateManagement p29State;
+
+    uint64_t p29Session = 99;
+    ReplayFaultCode p29Code = ReplayFaultCode::DeviceError;
+
+    const bool p29Initial =
+        !p29State.hasFaultNotification() &&
+        !p29State.getFaultNotification(p29Session, p29Code) &&
+        p29Session == 0 &&
+        p29Code == ReplayFaultCode::None &&
+        !p29State.tryEnterFault(1, true);
+
+    const bool p29InvalidRejected =
+        p29State.tryPublishData(true) &&
+        !p29State.tryEnterFault(0, true) &&
+        !p29State.tryEnterFault(2, true) &&
+        !p29State.tryEnterFault(0x100000000ULL, true) &&
+        !p29State.tryEnterFault(1, false) &&
+        !p29State.tryEnterFault(
+            1, true, ReplayFaultCode::None) &&
+        !p29State.tryEnterFault(
+            1, true, static_cast<ReplayFaultCode>(99)) &&
+        !p29State.hasFaultNotification() &&
+        p29State.progress.load(
+            std::memory_order_seq_cst) == ReplayProgress::Idle;
+
+    const bool p29NotificationAccepted =
+        p29State.tryEnterFault(
+            1, true, ReplayFaultCode::DeviceError) &&
+        p29State.hasFaultNotification() &&
+        p29State.getFaultNotification(p29Session, p29Code) &&
+        p29Session == 1 &&
+        p29Code == ReplayFaultCode::DeviceError &&
+        p29State.progress.load(
+            std::memory_order_seq_cst) == ReplayProgress::Fault &&
+        !p29State.canModifyData() &&
+        !p29State.tryReleaseData();
+
+    const bool p29NotificationRetained =
+        p29State.tryEnterStoppingFromFault(1, true) &&
+        p29State.getFaultNotification(p29Session, p29Code) &&
+        p29Session == 1 &&
+        p29Code == ReplayFaultCode::DeviceError &&
+        p29State.tryEnterFault(
+            1, true, ReplayFaultCode::SafetyViolation) &&
+        p29State.getFaultNotification(p29Session, p29Code) &&
+        p29Session == 1 &&
+        p29Code == ReplayFaultCode::DeviceError &&
+        p29State.tryEnterStoppingFromFault(1, true) &&
+        p29State.tryNotifyReleased(1, true) &&
+        p29State.tryReleaseData() &&
+        p29State.getFaultNotification(p29Session, p29Code) &&
+        p29Session == 1 &&
+        p29Code == ReplayFaultCode::DeviceError;
+
+    const bool passed29 =
+        p29Initial &&
+        p29InvalidRejected &&
+        p29NotificationAccepted &&
+        p29NotificationRetained;
+
+    fprintf(stderr, "P29 Replay fault notification: %s\n",
+        passed29 ? "PASS" : "FAIL");
+
+    // P30: 異常通知後の開始禁止・停止要求・隔離。
+    ReplayStateManagement p30IdleState;
+
+    const bool p30StartBlocked =
+        p30IdleState.tryPublishData(true) &&
+        p30IdleState.tryEnterFault(
+            1, true, ReplayFaultCode::DeviceError) &&
+        !p30IdleState.tryRequestStart(1, true) &&
+        !p30IdleState.hasPendingStartRequest(1) &&
+        !p30IdleState.tryEnterGuiding(1) &&
+        p30IdleState.tryRequestStop(1) &&
+        p30IdleState.hasPendingStopRequest(1) &&
+        !p30IdleState.tryReleaseData() &&
+        !p30IdleState.canModifyData();
+
+    ReplayStateManagement p30StartState;
+
+    const bool p30PendingStartBlocked =
+        p30StartState.tryPublishData(true) &&
+        p30StartState.tryRequestStart(1, true) &&
+        p30StartState.hasPendingStartRequest(1) &&
+        p30StartState.tryEnterFault(1, true) &&
+        !p30StartState.hasPendingStartRequest(1) &&
+        !p30StartState.tryEnterGuiding(1) &&
+        p30StartState.tryRequestStop(1) &&
+        p30StartState.hasPendingStopRequest(1);
+
+    ReplayStateManagement p30PlayState;
+
+    const bool p30PendingPlayBlocked =
+        p30PlayState.tryPublishData(true) &&
+        p30PlayState.tryRequestStart(1, true) &&
+        p30PlayState.tryEnterGuiding(1) &&
+        p30PlayState.tryRequestPlay(1, true) &&
+        p30PlayState.tryEnterFault(
+            1, true, ReplayFaultCode::SafetyViolation) &&
+        !p30PlayState.tryRequestPlay(1, true) &&
+        !p30PlayState.tryEnterPlaying(1, true, true) &&
+        p30PlayState.tryRequestStop(1) &&
+        p30PlayState.hasPendingStopRequest(1);
+
+    uint64_t p30Session = 0;
+    ReplayFaultCode p30Code = ReplayFaultCode::None;
+
+    const bool p30QuarantineProtected =
+        p30PlayState.tryQuarantineData() &&
+        !p30PlayState.canModifyData() &&
+        !p30PlayState.tryReleaseData() &&
+        !p30PlayState.tryRequestStart(1, true) &&
+        !p30PlayState.tryRequestPlay(1, true) &&
+        p30PlayState.hasPendingStopRequest(1) &&
+        p30PlayState.tryEnterStoppingFromFault(1, true) &&
+        !p30PlayState.tryReleaseData() &&
+        p30PlayState.hasPendingStopRequest(1) &&
+        p30PlayState.tryNotifyReleased(1, true) &&
+        !p30PlayState.hasPendingStopRequest(1) &&
+        !p30PlayState.canModifyData() &&
+        p30PlayState.tryReleaseData() &&
+        p30PlayState.canModifyData() &&
+        p30PlayState.getFaultNotification(p30Session, p30Code) &&
+        p30Session == 1 &&
+        p30Code == ReplayFaultCode::SafetyViolation &&
+        !p30PlayState.tryPublishData(true) &&
+        !p30PlayState.tryRequestStart(1, true) &&
+        !p30PlayState.tryEnterGuiding(1);
+
+    const bool passed30 =
+        p30StartBlocked &&
+        p30PendingStartBlocked &&
+        p30PendingPlayBlocked &&
+        p30QuarantineProtected;
+
+    fprintf(stderr, "P30 Replay fault safety: %s\n",
+        passed30 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -6782,7 +6995,9 @@ static bool testPrepareReplayData()
         passed25 &&
         passed26 &&
         passed27 &&
-        passed28;
+        passed28 &&
+        passed29 &&
+        passed30;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
