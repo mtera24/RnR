@@ -37,6 +37,7 @@ Description:
 #include <new>
 #include <optional>
 #include <atomic>
+#include <thread>
 
 // CSVファイルの読み込み・文字列解析
 #include <fstream>
@@ -681,6 +682,70 @@ public:
 // すべてのatomic操作にmemory_order_seq_cstを使用する。
 // 実機Replay制御への接続は行わない。
 static ReplayStateManagement replayState;
+
+// Replay用の運動状態スナップショット。
+struct ReplayMotionSnapshot
+{
+    double currentPosition[3] = {};
+    double targetPosition[3] = {};
+
+    uint64_t elapsedTimeMs = 0;
+    uint64_t sampleIndex = 0;
+    uint64_t updatedAt = 0;
+    uint64_t updateSequence = 0;
+
+    bool valid = false;
+};
+
+// Replay専用の運動状態共有機構。
+struct ReplayMotionSharing
+{
+    SRWLOCK lock = SRWLOCK_INIT;
+    ReplayMotionSnapshot snapshot = {};
+
+    // 運動状態を非待機で更新する。
+    // サーボスレッド専用。
+    bool tryWrite(const ReplayMotionSnapshot& source)
+    {
+        ReplayMotionSnapshot next = source;
+        next.updatedAt = GetTickCount64();
+        next.valid = true;
+
+        // ロック取得に失敗した場合は更新を見送る。
+        if (!TryAcquireSRWLockExclusive(&lock))
+        {
+            return false;
+        }
+
+        // 更新成功時のみ更新番号を進める。
+        next.updateSequence = snapshot.updateSequence + 1;
+        snapshot = next;
+
+        ReleaseSRWLockExclusive(&lock);
+
+        return true;
+    }
+
+    // 運動状態を非待機で取得する。
+    // メインスレッド専用。
+    bool tryRead(ReplayMotionSnapshot& destination)
+    {
+        // ロック取得に失敗した場合は取得を見送る。
+        if (!TryAcquireSRWLockShared(&lock))
+        {
+            return false;
+        }
+
+        destination = snapshot;
+
+        ReleaseSRWLockShared(&lock);
+
+        return true;
+    }
+};
+
+// 実機Replay制御にはまだ接続しない。
+static ReplayMotionSharing replayMotionSharing;
 
 
 static bool ReplayMode = false;
@@ -6787,6 +6852,154 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P30 Replay fault safety: %s\n",
         passed30 ? "PASS" : "FAIL");
 
+    // P31: 運動状態共有機構の初期状態。
+    ReplayMotionSharing p31Sharing;
+    ReplayMotionSnapshot p31Snapshot = {};
+
+    const bool passed31 =
+        p31Sharing.tryRead(p31Snapshot) &&
+        !p31Snapshot.valid &&
+        p31Snapshot.updateSequence == 0 &&
+        p31Snapshot.updatedAt == 0 &&
+        p31Snapshot.elapsedTimeMs == 0 &&
+        p31Snapshot.sampleIndex == 0 &&
+        p31Snapshot.currentPosition[0] == 0.0 &&
+        p31Snapshot.currentPosition[1] == 0.0 &&
+        p31Snapshot.currentPosition[2] == 0.0 &&
+        p31Snapshot.targetPosition[0] == 0.0 &&
+        p31Snapshot.targetPosition[1] == 0.0 &&
+        p31Snapshot.targetPosition[2] == 0.0;
+
+    fprintf(stderr, "P31 Replay motion initial state: %s\n",
+        passed31 ? "PASS" : "FAIL");
+
+    // P32: 運動状態の書き込み・読み出し・連続更新。
+    ReplayMotionSharing p32Sharing;
+    ReplayMotionSnapshot p32Source = {};
+    ReplayMotionSnapshot p32Result = {};
+
+    p32Source.currentPosition[0] = 10.0;
+    p32Source.currentPosition[1] = 20.0;
+    p32Source.currentPosition[2] = 30.0;
+
+    p32Source.targetPosition[0] = 40.0;
+    p32Source.targetPosition[1] = 50.0;
+    p32Source.targetPosition[2] = 60.0;
+
+    p32Source.elapsedTimeMs = 100;
+    p32Source.sampleIndex = 5;
+
+    const bool p32FirstUpdate =
+        p32Sharing.tryWrite(p32Source) &&
+        p32Sharing.tryRead(p32Result) &&
+        p32Result.valid &&
+        p32Result.updateSequence == 1 &&
+        p32Result.currentPosition[0] == 10.0 &&
+        p32Result.currentPosition[1] == 20.0 &&
+        p32Result.currentPosition[2] == 30.0 &&
+        p32Result.targetPosition[0] == 40.0 &&
+        p32Result.targetPosition[1] == 50.0 &&
+        p32Result.targetPosition[2] == 60.0 &&
+        p32Result.elapsedTimeMs == 100 &&
+        p32Result.sampleIndex == 5;
+
+    const uint64_t p32FirstUpdatedAt = p32Result.updatedAt;
+
+    p32Source.currentPosition[0] = 11.0;
+    p32Source.targetPosition[0] = 41.0;
+    p32Source.elapsedTimeMs = 200;
+    p32Source.sampleIndex = 10;
+
+    const bool p32SecondUpdate =
+        p32Sharing.tryWrite(p32Source) &&
+        p32Sharing.tryRead(p32Result) &&
+        p32Result.valid &&
+        p32Result.updateSequence == 2 &&
+        p32Result.updatedAt >= p32FirstUpdatedAt &&
+        p32Result.currentPosition[0] == 11.0 &&
+        p32Result.targetPosition[0] == 41.0 &&
+        p32Result.elapsedTimeMs == 200 &&
+        p32Result.sampleIndex == 10;
+
+    // 読み出しだけでは更新番号が変化しない。
+    const bool p32ReadOnly =
+        p32Sharing.tryRead(p32Result) &&
+        p32Result.updateSequence == 2;
+
+    const bool passed32 =
+        p32FirstUpdate &&
+        p32SecondUpdate &&
+        p32ReadOnly;
+
+    fprintf(stderr, "P32 Replay motion updates: %s\n",
+        passed32 ? "PASS" : "FAIL");
+
+    // P33: ロック競合時の非待機動作。
+    ReplayMotionSharing p33Sharing;
+    ReplayMotionSnapshot p33Source = {};
+    ReplayMotionSnapshot p33Result = {};
+
+    p33Source.currentPosition[0] = 10.0;
+
+    const bool p33InitialWrite =
+        p33Sharing.tryWrite(p33Source);
+
+    p33Source.currentPosition[0] = 20.0;
+    p33Result.currentPosition[0] = -1.0;
+
+    bool p33WriteRejected = false;
+    bool p33ReadRejected = false;
+
+    // メイン側で排他ロックを保持する。
+    AcquireSRWLockExclusive(&p33Sharing.lock);
+
+    // 別スレッドから非待機型のアクセスを試みる。
+    std::thread p33Worker([&]()
+        {
+            p33WriteRejected =
+                !p33Sharing.tryWrite(p33Source);
+
+            p33ReadRejected =
+                !p33Sharing.tryRead(p33Result);
+        });
+
+    // ロック保持中に試験用スレッドが終了できることを確認する。
+    p33Worker.join();
+
+    ReleaseSRWLockExclusive(&p33Sharing.lock);
+
+    // 読み出し失敗時に取得先が変更されていないこと。
+    const bool p33DestinationPreserved =
+        p33Result.currentPosition[0] == -1.0 &&
+        !p33Result.valid &&
+        p33Result.updateSequence == 0;
+
+    // 書き込み失敗時に共有データが変更されていないこと。
+    const bool p33SnapshotPreserved =
+        p33Sharing.tryRead(p33Result) &&
+        p33Result.valid &&
+        p33Result.currentPosition[0] == 10.0 &&
+        p33Result.updateSequence == 1;
+
+    // ロック解放後は正常に更新できること。
+    const bool p33Recovered =
+        p33Sharing.tryWrite(p33Source) &&
+        p33Sharing.tryRead(p33Result) &&
+        p33Result.valid &&
+        p33Result.currentPosition[0] == 20.0 &&
+        p33Result.updateSequence == 2;
+
+    const bool passed33 =
+        p33InitialWrite &&
+        p33WriteRejected &&
+        p33ReadRejected &&
+        p33DestinationPreserved &&
+        p33SnapshotPreserved &&
+        p33Recovered;
+
+    fprintf(stderr, "P33 Replay motion lock contention: %s\n",
+        passed33 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -6997,7 +7210,10 @@ static bool testPrepareReplayData()
         passed27 &&
         passed28 &&
         passed29 &&
-        passed30;
+        passed30 &&
+        passed31 &&
+        passed32 &&
+        passed33;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
