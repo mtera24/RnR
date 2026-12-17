@@ -747,6 +747,154 @@ struct ReplayMotionSharing
 // 実機Replay制御にはまだ接続しない。
 static ReplayMotionSharing replayMotionSharing;
 
+// 生存監視の判定結果。
+enum class ReplayHeartbeatStatus
+{
+    Inactive,
+    Uninitialized,
+    Alive,
+    TimedOut
+};
+
+// Replay専用の双方向生存監視機構。
+struct ReplayWatchdog
+{
+    // 未初期化状態を表す専用値。
+    static constexpr uint64_t UNINITIALIZED =
+        (std::numeric_limits<uint64_t>::max)();
+
+    // メイン側が更新する生存通知時刻。
+    std::atomic<uint64_t> mainHeartbeat{ UNINITIALIZED };
+
+    // サーボ側が更新する生存通知時刻。
+    std::atomic<uint64_t> servoHeartbeat{ UNINITIALIZED };
+
+    // メイン側が設定する監視開始時刻。
+    std::atomic<uint64_t> startedAt{ UNINITIALIZED };
+
+    // メイン側が管理する監視有効状態。
+    std::atomic<bool> monitoringActive{ false };
+
+    // 監視を開始する。
+    // メインスレッド専用。
+    bool tryStartMonitoring(uint64_t now)
+    {
+        if (now == UNINITIALIZED ||
+            startedAt.load(std::memory_order_seq_cst) != UNINITIALIZED)
+        {
+            return false;
+        }
+
+        startedAt.store(now, std::memory_order_seq_cst);
+
+        monitoringActive.store(
+            true, std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // 監視を終了する。
+    // メインスレッド専用。
+    void stopMonitoring()
+    {
+        monitoringActive.store(
+            false, std::memory_order_seq_cst);
+    }
+
+    // メイン側の生存通知を更新する。
+    // メインスレッド専用。
+    bool updateMainHeartbeat(uint64_t now)
+    {
+        if (!monitoringActive.load(std::memory_order_seq_cst) ||
+            now == UNINITIALIZED)
+        {
+            return false;
+        }
+
+        mainHeartbeat.store(now, std::memory_order_seq_cst);
+
+        return true;
+    }
+
+    // サーボ側の生存通知を更新する。
+    // サーボスレッド専用。
+    bool updateServoHeartbeat(uint64_t now)
+    {
+        if (!monitoringActive.load(std::memory_order_seq_cst) ||
+            now == UNINITIALIZED)
+        {
+            return false;
+        }
+
+        servoHeartbeat.store(now, std::memory_order_seq_cst);
+
+        return true;
+    }
+
+private:
+    // 指定された生存通知の状態を判定する。
+    ReplayHeartbeatStatus checkHeartbeat(
+        const std::atomic<uint64_t>& heartbeat,
+        uint64_t now,
+        uint64_t timeoutMs) const
+    {
+        if (!monitoringActive.load(std::memory_order_seq_cst))
+        {
+            return ReplayHeartbeatStatus::Inactive;
+        }
+
+        const uint64_t lastHeartbeat =
+            heartbeat.load(std::memory_order_seq_cst);
+
+        const bool initialized =
+            lastHeartbeat != UNINITIALIZED;
+
+        // 未通知の場合は監視開始時刻を基準とする。
+        const uint64_t referenceTime = initialized
+            ? lastHeartbeat
+            : startedAt.load(std::memory_order_seq_cst);
+
+        // 時刻取得と生存通知更新の前後関係による
+        // 符号なし整数の減算アンダーフローを防ぐ。
+        const uint64_t elapsed = now >= referenceTime
+            ? now - referenceTime
+            : 0;
+
+        if (elapsed >= timeoutMs)
+        {
+            return ReplayHeartbeatStatus::TimedOut;
+        }
+
+        return initialized
+            ? ReplayHeartbeatStatus::Alive
+            : ReplayHeartbeatStatus::Uninitialized;
+    }
+
+public:
+    // メイン側の生存状態を判定する。
+    // サーボスレッド専用。
+    ReplayHeartbeatStatus checkMainHeartbeat(
+        uint64_t now,
+        uint64_t timeoutMs) const
+    {
+        return checkHeartbeat(
+            mainHeartbeat, now, timeoutMs);
+    }
+
+    // サーボ側の生存状態を判定する。
+    // メインスレッド専用。
+    ReplayHeartbeatStatus checkServoHeartbeat(
+        uint64_t now,
+        uint64_t timeoutMs) const
+    {
+        return checkHeartbeat(
+            servoHeartbeat, now, timeoutMs);
+    }
+};
+
+// 実機Replay制御にはまだ接続しない。
+static ReplayWatchdog replayWatchdog;
+
 
 static bool ReplayMode = false;
 static bool ReplayReady = false; // whether replay data loaded or not.
@@ -7000,6 +7148,195 @@ static bool testPrepareReplayData()
     fprintf(stderr, "P33 Replay motion lock contention: %s\n",
         passed33 ? "PASS" : "FAIL");
 
+    // P34: 生存監視の初期状態・開始・終了。
+    ReplayWatchdog p34Watchdog;
+
+    const bool p34Initial =
+        p34Watchdog.checkMainHeartbeat(0, 100) ==
+        ReplayHeartbeatStatus::Inactive &&
+        p34Watchdog.checkServoHeartbeat(0, 100) ==
+        ReplayHeartbeatStatus::Inactive &&
+        !p34Watchdog.updateMainHeartbeat(0) &&
+        !p34Watchdog.updateServoHeartbeat(0);
+
+    const bool p34Started =
+        !p34Watchdog.tryStartMonitoring(
+            ReplayWatchdog::UNINITIALIZED) &&
+        p34Watchdog.tryStartMonitoring(0) &&
+        !p34Watchdog.tryStartMonitoring(1) &&
+        p34Watchdog.checkMainHeartbeat(0, 100) ==
+        ReplayHeartbeatStatus::Uninitialized &&
+        p34Watchdog.checkServoHeartbeat(0, 100) ==
+        ReplayHeartbeatStatus::Uninitialized;
+
+    p34Watchdog.stopMonitoring();
+
+    const bool p34Stopped =
+        p34Watchdog.checkMainHeartbeat(200, 100) ==
+        ReplayHeartbeatStatus::Inactive &&
+        p34Watchdog.checkServoHeartbeat(200, 100) ==
+        ReplayHeartbeatStatus::Inactive &&
+        !p34Watchdog.updateMainHeartbeat(200) &&
+        !p34Watchdog.updateServoHeartbeat(200) &&
+        !p34Watchdog.tryStartMonitoring(200);
+
+    const bool passed34 =
+        p34Initial &&
+        p34Started &&
+        p34Stopped;
+
+    fprintf(stderr, "P34 Replay watchdog lifecycle: %s\n",
+        passed34 ? "PASS" : "FAIL");
+
+    // P35: 双方向の正常な生存通知。
+    ReplayWatchdog p35Watchdog;
+
+    const bool p35Started =
+        p35Watchdog.tryStartMonitoring(1000);
+
+    const bool p35MainUpdated =
+        p35Watchdog.updateMainHeartbeat(1010) &&
+        p35Watchdog.checkMainHeartbeat(1020, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p35Watchdog.checkServoHeartbeat(1020, 100) ==
+        ReplayHeartbeatStatus::Uninitialized;
+
+    const bool p35ServoUpdated =
+        p35Watchdog.updateServoHeartbeat(1030) &&
+        p35Watchdog.checkMainHeartbeat(1040, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p35Watchdog.checkServoHeartbeat(1040, 100) ==
+        ReplayHeartbeatStatus::Alive;
+
+    const bool p35Repeated =
+        p35Watchdog.updateMainHeartbeat(1050) &&
+        p35Watchdog.updateServoHeartbeat(1060) &&
+        p35Watchdog.mainHeartbeat.load(
+            std::memory_order_seq_cst) == 1050 &&
+        p35Watchdog.servoHeartbeat.load(
+            std::memory_order_seq_cst) == 1060 &&
+        p35Watchdog.checkMainHeartbeat(1070, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p35Watchdog.checkServoHeartbeat(1070, 100) ==
+        ReplayHeartbeatStatus::Alive;
+
+    const bool passed35 =
+        p35Started &&
+        p35MainUpdated &&
+        p35ServoUpdated &&
+        p35Repeated;
+
+    fprintf(stderr, "P35 Replay heartbeat updates: %s\n",
+        passed35 ? "PASS" : "FAIL");
+
+    // P36: 更新停止とタイムアウト境界。
+    ReplayWatchdog p36Watchdog;
+
+    const bool p36Started =
+        p36Watchdog.tryStartMonitoring(1000);
+
+    // 生存通知が一度も届かない場合。
+    const bool p36Uninitialized =
+        p36Watchdog.checkMainHeartbeat(1099, 100) ==
+        ReplayHeartbeatStatus::Uninitialized &&
+        p36Watchdog.checkServoHeartbeat(1099, 100) ==
+        ReplayHeartbeatStatus::Uninitialized &&
+        p36Watchdog.checkMainHeartbeat(1100, 100) ==
+        ReplayHeartbeatStatus::TimedOut &&
+        p36Watchdog.checkServoHeartbeat(1100, 100) ==
+        ReplayHeartbeatStatus::TimedOut;
+
+    const bool p36Updated =
+        p36Watchdog.updateMainHeartbeat(1110) &&
+        p36Watchdog.updateServoHeartbeat(1110);
+
+    // メイン側だけ更新が停止した場合。
+    const bool p36MainTimeout =
+        p36Watchdog.updateServoHeartbeat(1200) &&
+        p36Watchdog.checkMainHeartbeat(1209, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p36Watchdog.checkMainHeartbeat(1210, 100) ==
+        ReplayHeartbeatStatus::TimedOut &&
+        p36Watchdog.checkServoHeartbeat(1210, 100) ==
+        ReplayHeartbeatStatus::Alive;
+
+    // サーボ側だけ更新が停止した場合。
+    const bool p36ServoTimeout =
+        p36Watchdog.updateMainHeartbeat(1290) &&
+        p36Watchdog.checkServoHeartbeat(1299, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p36Watchdog.checkServoHeartbeat(1300, 100) ==
+        ReplayHeartbeatStatus::TimedOut &&
+        p36Watchdog.checkMainHeartbeat(1300, 100) ==
+        ReplayHeartbeatStatus::Alive;
+
+    // 判定用時刻の取得後に相手側が更新した場合。
+    const bool p36NewerHeartbeat =
+        p36Watchdog.updateServoHeartbeat(1310) &&
+        p36Watchdog.checkServoHeartbeat(1309, 100) ==
+        ReplayHeartbeatStatus::Alive;
+
+    const bool passed36 =
+        p36Started &&
+        p36Uninitialized &&
+        p36Updated &&
+        p36MainTimeout &&
+        p36ServoTimeout &&
+        p36NewerHeartbeat;
+
+    fprintf(stderr, "P36 Replay heartbeat timeout: %s\n",
+        passed36 ? "PASS" : "FAIL");
+
+    // P37: 運動状態共有と生存監視の独立性。
+    ReplayWatchdog p37Watchdog;
+    ReplayMotionSharing p37Sharing;
+    ReplayMotionSnapshot p37Source = {};
+
+    const bool p37Started =
+        p37Watchdog.tryStartMonitoring(1000) &&
+        p37Watchdog.updateMainHeartbeat(1000) &&
+        p37Watchdog.updateServoHeartbeat(1000);
+
+    bool p37WriteRejected = false;
+    bool p37ServoUpdated = false;
+
+    // 運動状態共有のロック競合を発生させる。
+    AcquireSRWLockExclusive(&p37Sharing.lock);
+
+    std::thread p37Worker([&]()
+        {
+            p37WriteRejected =
+                !p37Sharing.tryWrite(p37Source);
+
+            // 運動状態を共有できなくても生存通知を更新する。
+            p37ServoUpdated =
+                p37Watchdog.updateServoHeartbeat(1090);
+        });
+
+    p37Worker.join();
+
+    ReleaseSRWLockExclusive(&p37Sharing.lock);
+
+    ReplayMotionSnapshot p37Result = {};
+
+    const bool p37Independent =
+        p37Sharing.tryRead(p37Result) &&
+        !p37Result.valid &&
+        p37Result.updateSequence == 0 &&
+        p37Watchdog.checkServoHeartbeat(1100, 100) ==
+        ReplayHeartbeatStatus::Alive &&
+        p37Watchdog.checkMainHeartbeat(1100, 100) ==
+        ReplayHeartbeatStatus::TimedOut;
+
+    const bool passed37 =
+        p37Started &&
+        p37WriteRejected &&
+        p37ServoUpdated &&
+        p37Independent;
+
+    fprintf(stderr, "P37 Replay watchdog independence: %s\n",
+        passed37 ? "PASS" : "FAIL");
+
     // オフライン試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
@@ -7213,7 +7550,11 @@ static bool testPrepareReplayData()
         passed30 &&
         passed31 &&
         passed32 &&
-        passed33;
+        passed33 &&
+        passed34 &&
+        passed35 &&
+        passed36 &&
+        passed37;
 
     fprintf(stderr, "All prepareReplayData tests: %s\n",
         allPassed ? "PASS" : "FAIL");
