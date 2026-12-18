@@ -9967,6 +9967,92 @@ static void updateIntegrationMainControl(
     }
 }
 
+// 統合試験専用のサーボ側管理情報。
+// サーボスレッドのみが読み書きする。
+struct IntegrationServoStatus
+{
+    uint64_t closedSession = 0;
+};
+
+// サーボ側基本制御処理の1反復を実行する。
+// true：処理継続、false：セッション終了。
+static bool updateIntegrationServoControl(
+    ReplayStateManagement& state,
+    ReplayWatchdog& watchdog,
+    IntegrationServoStatus& status,
+    uint64_t now)
+{
+    // オフライン試験専用の生存監視上限。
+    constexpr uint64_t MAIN_TIMEOUT_MS = 100;
+
+    // 終了済みセッションを再開しない。
+    if (status.closedSession != 0)
+    {
+        return false;
+    }
+
+    // サーボ側生存通知を更新する。
+    watchdog.updateServoHeartbeat(now);
+
+    // 公開済みセッション番号を取得する。
+    const uint64_t session =
+        state.publishedSession.load(
+            std::memory_order_seq_cst);
+
+    // 現段階ではセッション番号1のみを扱う。
+    if (session != 1)
+    {
+        return true;
+    }
+
+    // メイン側生存監視異常を通知する。
+    if (watchdog.checkMainHeartbeat(
+        now, MAIN_TIMEOUT_MS) ==
+        ReplayHeartbeatStatus::TimedOut)
+    {
+        state.tryEnterFault(
+            session,
+            true,
+            ReplayFaultCode::MainHeartbeatLost);
+    }
+
+    // 異常状態から停止処理へ移行する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Fault)
+    {
+        state.tryEnterStoppingFromFault(
+            session, true);
+    }
+
+    // 停止要求を開始要求より優先する。
+    if (state.hasPendingStopRequest(session))
+    {
+        state.tryEnterStoppingByRequest(session);
+    }
+
+    // 停止処理を完了する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Stopping)
+    {
+        // 現段階では軌道データを参照していない。
+        // セッションを恒久的に終了扱いとする。
+        status.closedSession = session;
+
+        // 以後の反復で再参照しない状態を確定してから
+        // メイン側に参照終了を通知する。
+        state.tryNotifyReleased(session, true);
+
+        return false;
+    }
+
+    // 有効な開始要求を受理する。
+    state.tryEnterGuiding(session);
+
+    return true;
+}
+
 /*******************************************************************************
  Main function.
  Initializes the device, starts the schedule, creates a schedule callback
@@ -11028,6 +11114,172 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I3 abnormal control tests: 7 passed, 0 failed\n");
+
+    // I4：サーボ側の開始・正常停止試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        // 未公開状態では開始しない。
+        if (!check("I401 No start before publication",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 1000) &&
+            state.progress.load() == ReplayProgress::Idle &&
+            servo.closedSession == 0 &&
+            state.releasedSession.load() == 0))
+        {
+            return 1;
+        }
+
+        if (!prepareIntegrationTestData(state, data) ||
+            !state.tryPublishData(true) ||
+            !watchdog.tryStartMonitoring(1000) ||
+            !watchdog.updateMainHeartbeat(1000))
+        {
+            return 1;
+        }
+
+        // 不一致の開始要求を模擬する。
+        state.startSession.store(2);
+
+        if (!check("I402 Mismatched start request rejected",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 1010) &&
+            state.progress.load() == ReplayProgress::Idle &&
+            servo.closedSession == 0 &&
+            state.releasedSession.load() == 0))
+        {
+            return 1;
+        }
+
+        // 模擬要求を解除し、正規の開始要求を発行する。
+        state.startSession.store(0);
+
+        if (!state.tryRequestStart(1, true))
+        {
+            return 1;
+        }
+
+        if (!check("I403 Valid start request accepted",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 1020) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            watchdog.checkServoHeartbeat(1020, 100) ==
+            ReplayHeartbeatStatus::Alive &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // Guiding中の停止要求を発行する。
+        if (!state.tryRequestStop(1))
+        {
+            return 1;
+        }
+
+        if (!check("I405 Stop and release during guiding",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 1030) &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            !state.canModifyData() &&
+            state.tryReleaseData()))
+        {
+            return 1;
+        }
+    }
+
+    // I4：開始要求と停止要求が共存する場合の試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 2000) ||
+            !state.tryRequestStop(1))
+        {
+            return 1;
+        }
+
+        if (!check("I404 Stop takes priority over start",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 2010) &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            !state.hasPendingStartRequest(1) &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+    }
+
+    // I4：メイン側生存監視異常と再開禁止の試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 3000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 3010))
+        {
+            return 1;
+        }
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        // メイン側生存通知を更新せずに上限時刻へ進める。
+        if (!check("I406 Main heartbeat timeout and release",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 3100) &&
+            state.getFaultNotification(
+                faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::MainHeartbeatLost &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // 生存通知回復後も終了済みセッションを再開しない。
+        if (!watchdog.updateMainHeartbeat(3110) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        const uint64_t lastServoHeartbeat =
+            watchdog.servoHeartbeat.load();
+
+        if (!check("I407 Closed session cannot restart",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 3110) &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            watchdog.servoHeartbeat.load() ==
+            lastServoHeartbeat &&
+            state.canModifyData() &&
+            !state.tryRequestStart(1, true)))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 basic servo control tests: 7 passed, 0 failed\n");
 
     return 0;
 }
