@@ -9737,7 +9737,61 @@ static bool releaseDeviceResources(HHD hHD)
     return success;
 }
 
- 
+
+// 統合試験専用の固定軌道を生成・検査する。
+// メインスレッド専用。通常Replayのデータと許可フラグは変更しない。
+static bool prepareIntegrationTestData(
+    const ReplayStateManagement& state,
+    std::vector<MotionSample>& data)
+{
+    // 公開中および隔離中のデータ変更を禁止する。
+    if (!state.canModifyData())
+    {
+        return false;
+    }
+
+    // 固定試験データを一時領域に生成する。
+    std::vector<MotionSample> candidate(3);
+
+    for (size_t i = 0; i < candidate.size(); ++i)
+    {
+        candidate[i].time_ms = i * 10;
+        candidate[i].position[0] =
+            static_cast<double>(i) * 0.5;
+    }
+
+    // オフライン試験専用の仮想安全制限値。
+    // 実機用の安全制限値ではない。
+    const ReplaySafetyLimits limits{
+        100, 1000, 10, 5.0, 100.0, 1000.0,
+        TEST_REPLAY_WORKSPACE
+    };
+
+    // 音声情報を持たない無音データとして検査する。
+    const MotionCSVMetadata metadata{};
+    const MotionCSVColumns columns{};
+
+    // 既存の安全検査機構を再利用する。
+    if (!validateReplaySafetyLimits(limits) ||
+        candidate.size() < 3 ||
+        !validateRawReplayTiming(candidate, limits) ||
+        !validateResampledReplayTiming(candidate, limits) ||
+        !validateReplayAudio(candidate, metadata, columns) ||
+        !validateReplayPositions(candidate) ||
+        !validateReplayWorkspace(candidate, limits) ||
+        !validateReplayStepDistance(candidate, limits) ||
+        !validateReplaySpeed(candidate, limits) ||
+        !validateReplayAcceleration(candidate, limits))
+    {
+        return false;
+    }
+
+    // 全検査合格後にのみ格納データを更新する。
+    data.swap(candidate);
+
+    return true;
+}
+
 
 /*******************************************************************************
  Main function.
@@ -10406,16 +10460,120 @@ if (VerboseMode) {
 // 現段階では起動経路のみを実装する。
 if (testReplayIntegration)
 {
-    if (strcmp(Language, "ja") == 0)
+    // 通常Replayとは独立した試験用データと状態管理。
+    ReplayStateManagement testState;
+    std::vector<MotionSample> testData;
+
+    // 固定試験データを生成し、安全性検査を行う。
+    const bool prepared =
+        prepareIntegrationTestData(testState, testData);
+
+    fprintf(stderr,
+        "I201 Fixed test data preparation: %s\n",
+        prepared ? "PASS" : "FAIL");
+
+    if (!prepared)
     {
-        printf("Replay統合試験モードを起動しました。\n");
-        printf("統合試験本体は未実装です。\n");
+        return 1;
     }
-    else
+
+    // 生成された軌道を確認する。
+    for (const MotionSample& sample : testData)
     {
-        printf("Replay integration test mode started.\n");
-        printf("Integration tests are not implemented yet.\n");
+        printf("t=%llu ms, position=(%.3f, %.3f, %.3f)\n",
+            static_cast<unsigned long long>(sample.time_ms),
+            sample.position[0],
+            sample.position[1],
+            sample.position[2]);
     }
+
+    // 変更拒否時の比較に使用する元データを保存する。
+    const std::vector<MotionSample> originalData = testData;
+    const MotionSample* originalAddress = testData.data();
+
+    // 試験結果を表示する。
+    auto check = [](const char* name, bool result)
+        {
+            fprintf(stderr, "%s: %s\n",
+                name, result ? "PASS" : "FAIL");
+
+            return result;
+        };
+
+    // 検査済みデータを公開して凍結する。
+    if (!check("I202 Data publication",
+        testState.tryPublishData(prepared) &&
+        !testState.canModifyData()))
+    {
+        return 1;
+    }
+
+    // 公開中の実際のデータ更新を拒否する。
+    if (!check("I203 Published data modification rejection",
+        !prepareIntegrationTestData(testState, testData) &&
+        testData.data() == originalAddress &&
+        equalMotionData(testData, originalData)))
+    {
+        return 1;
+    }
+
+    // 参照終了通知がない状態での凍結解除を拒否する。
+    if (!check("I204 Premature release rejection",
+        !testState.tryReleaseData() &&
+        !testState.canModifyData()))
+    {
+        return 1;
+    }
+
+    // 停止要求を発行してからデータを隔離する。
+    if (!check("I205 Data quarantine",
+        testState.tryRequestStop(1) &&
+        testState.tryQuarantineData() &&
+        !testState.canModifyData()))
+    {
+        return 1;
+    }
+
+    // 隔離中の実際のデータ更新を拒否する。
+    if (!check("I206 Quarantined data modification rejection",
+        !prepareIntegrationTestData(testState, testData) &&
+        testData.data() == originalAddress &&
+        equalMotionData(testData, originalData)))
+    {
+        return 1;
+    }
+
+    // サーボ側の停止処理をオフラインで模擬する。
+    // 参照終了が未確認の場合は通知・凍結解除を拒否する。
+    if (!check("I207 Unconfirmed reference release rejection",
+        testState.tryEnterStoppingByRequest(1) &&
+        !testState.tryNotifyReleased(1, false) &&
+        !testState.tryReleaseData() &&
+        !testState.canModifyData()))
+    {
+        return 1;
+    }
+
+    // サーボ側の正当な参照終了通知を模擬する。
+    if (!check("I208 Confirmed reference release",
+        testState.tryNotifyReleased(1, true) &&
+        !testState.canModifyData() &&
+        testState.tryReleaseData() &&
+        testState.canModifyData()))
+    {
+        return 1;
+    }
+
+    // 凍結解除後にデータ更新が可能になることを確認する。
+    if (!check("I209 Data modification after release",
+        prepareIntegrationTestData(testState, testData) &&
+        equalMotionData(testData, originalData)))
+    {
+        return 1;
+    }
+
+    fprintf(stderr,
+        "I2 integration data tests: 9 passed, 0 failed\n");
 
     return 0;
 }
