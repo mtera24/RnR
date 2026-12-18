@@ -9775,6 +9775,9 @@ int main(int argc, char* argv[])
     // Touchを使用しないReplay準備処理の単体試験モード。
     bool testPrepareReplay = false;
 
+    // Touchを使用しないReplay制御経路の統合試験モード。
+    bool testReplayIntegration = false;
+
     // Touchを使用しない安全制限値の単体試験モード。
     bool testSafetyLimits = false;
 
@@ -9905,6 +9908,12 @@ for (int i = 1; i < argc; ++i) {
         testPrepareReplay = true;
     }
 
+    // Replay制御経路の統合試験モードを指定する。
+    else if (strcmp(argv[i], "--test-replay-integration") == 0)
+    {
+        testReplayIntegration = true;
+    }
+
     // 安全制限値の単体試験を指定する。
     else if (strcmp(argv[i], "--test-replay-safety-limits") == 0)
     {
@@ -9998,6 +10007,42 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// Replay統合試験は独立したオフライン試験モードとする。
+// 他の動作モードやファイル指定との併用を禁止する。
+// 言語指定・Verbose指定は許可する。
+if (testReplayIntegration)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testRawTiming ||
+        testResampledTiming ||
+        testAudio ||
+        testGeometry ||
+        testSpeed ||
+        testAcceleration ||
+        testWorkspace ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-integration cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // Replay安全可動範囲検査は他の動作モードやファイル指定と
@@ -10355,6 +10400,24 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// Replay統合試験専用処理をTouch初期化前に実行する。
+// 現段階では起動経路のみを実装する。
+if (testReplayIntegration)
+{
+    if (strcmp(Language, "ja") == 0)
+    {
+        printf("Replay統合試験モードを起動しました。\n");
+        printf("統合試験本体は未実装です。\n");
+    }
+    else
+    {
+        printf("Replay integration test mode started.\n");
+        printf("Integration tests are not implemented yet.\n");
+    }
+
+    return 0;
 }
 
 // Touchを初期化する前に安全可動範囲の単体試験を実行し、
