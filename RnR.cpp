@@ -9793,6 +9793,180 @@ static bool prepareIntegrationTestData(
 }
 
 
+// 統合試験専用のメイン側制御を開始する。
+// デバイス初期化および力覚出力は行わない。
+static bool startIntegrationMainControl(
+    ReplayStateManagement& state,
+    ReplayWatchdog& watchdog,
+    std::vector<MotionSample>& data,
+    uint64_t now)
+{
+    // 固定試験データを生成・検査する。
+    if (!prepareIntegrationTestData(state, data))
+    {
+        return false;
+    }
+
+    // 検査済みデータを公開して凍結する。
+    if (!state.tryPublishData(true))
+    {
+        return false;
+    }
+
+    // 生存監視を開始する。
+    if (!watchdog.tryStartMonitoring(now) ||
+        !watchdog.updateMainHeartbeat(now))
+    {
+        // 開始失敗時も公開済みデータを保護する。
+        state.tryRequestStop(1);
+        state.tryQuarantineData();
+
+        return false;
+    }
+
+    // 統合試験専用の開始要求を発行する。
+    if (!state.tryRequestStart(1, true))
+    {
+        state.tryRequestStop(1);
+        state.tryQuarantineData();
+
+        return false;
+    }
+
+    return true;
+}
+
+// 統合試験専用のメイン側管理情報。
+struct IntegrationMainStatus
+{
+    ReplayMotionSnapshot motion{};
+
+    uint64_t faultSession = 0;
+    ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+    bool servoTimedOut = false;
+    bool stopRequested = false;
+    uint64_t stopRequestedAt = 0;
+};
+
+// メイン側監視処理の1反復を実行する。
+// 時刻および利用者操作はオフライン試験で模擬する。
+static void updateIntegrationMainControl(
+    ReplayStateManagement& state,
+    ReplayWatchdog& watchdog,
+    ReplayMotionSharing& sharing,
+    IntegrationMainStatus& status,
+    const std::vector<MotionSample>& data,
+    uint64_t now,
+    bool userPermitted,
+    bool userRequestedStop)
+{
+    // オフライン試験専用の設定値。
+    constexpr uint64_t SERVO_TIMEOUT_MS = 100;
+    constexpr uint64_t STOP_TIMEOUT_MS = 200;
+    constexpr uint64_t MOTION_MAX_AGE_MS = 50;
+    constexpr double ARRIVAL_DISTANCE_MM = 0.1;
+
+    // 参照終了済みの場合は凍結を解除する。
+    if (state.tryReleaseData())
+    {
+        watchdog.stopMonitoring();
+        return;
+    }
+
+    if (state.canModifyData())
+    {
+        return;
+    }
+
+    // 生存通知を更新し、サーボ側の生存状態を確認する。
+    watchdog.updateMainHeartbeat(now);
+
+    if (watchdog.checkServoHeartbeat(
+        now, SERVO_TIMEOUT_MS) ==
+        ReplayHeartbeatStatus::TimedOut)
+    {
+        status.servoTimedOut = true;
+    }
+
+    // 独立した異常情報を取得する。
+    const bool faultDetected =
+        state.getFaultNotification(
+            status.faultSession,
+            status.faultCode);
+
+    // 異常および停止要求を再生許可より優先する。
+    if (faultDetected ||
+        status.servoTimedOut ||
+        userRequestedStop ||
+        state.hasPendingStopRequest(1))
+    {
+        if (!status.stopRequested)
+        {
+            if (state.tryRequestStop(1) ||
+                state.hasPendingStopRequest(1))
+            {
+                status.stopRequested = true;
+                status.stopRequestedAt = now;
+            }
+        }
+    }
+
+    // 停止処理中は再生許可を発行しない。
+    if (status.stopRequested)
+    {
+        // 停止応答が得られない場合は隔離する。
+        if (now >= status.stopRequestedAt &&
+            now - status.stopRequestedAt >= STOP_TIMEOUT_MS)
+        {
+            state.tryQuarantineData();
+        }
+
+        return;
+    }
+
+    if (faultDetected ||
+        status.servoTimedOut ||
+        userRequestedStop)
+    {
+        return;
+    }
+
+    // 非待機で運動状態を取得する。
+    // 取得失敗時は前回の取得結果を保持する。
+    sharing.tryRead(status.motion);
+
+    // 有効かつ新鮮な運動状態のみ到達判定に使用する。
+    if (!status.motion.valid ||
+        status.motion.updateSequence == 0 ||
+        now < status.motion.updatedAt ||
+        now - status.motion.updatedAt > MOTION_MAX_AGE_MS ||
+        data.empty())
+    {
+        return;
+    }
+
+    // 現在位置と軌道開始位置との距離を計算する。
+    double distanceSquared = 0.0;
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        const double delta =
+            status.motion.currentPosition[axis] -
+            data.front().position[axis];
+
+        distanceSquared += delta * delta;
+    }
+
+    // 開始位置到達と利用者の明示的許可を確認する。
+    if (distanceSquared <=
+        ARRIVAL_DISTANCE_MM * ARRIVAL_DISTANCE_MM &&
+        userPermitted)
+    {
+        state.tryRequestPlay(1, true);
+    }
+}
+
 /*******************************************************************************
  Main function.
  Initializes the device, starts the schedule, creates a schedule callback
@@ -10574,6 +10748,286 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I2 integration data tests: 9 passed, 0 failed\n");
+
+    // I3：メイン側正常制御経路の試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus status;
+        std::vector<MotionSample> data;
+
+        const uint64_t now = GetTickCount64();
+
+        // メイン側初期化と開始要求を確認する。
+        if (!check("I301 Main control startup",
+            startIntegrationMainControl(
+                state, watchdog, data, now) &&
+            !state.canModifyData() &&
+            state.hasPendingStartRequest(1) &&
+            watchdog.checkMainHeartbeat(now, 100) ==
+            ReplayHeartbeatStatus::Alive))
+        {
+            return 1;
+        }
+
+        // サーボ側の開始要求受理を模擬する。
+        if (!state.tryEnterGuiding(1) ||
+            !watchdog.updateServoHeartbeat(now))
+        {
+            return 1;
+        }
+
+        // 開始位置から離れた状態を模擬する。
+        ReplayMotionSnapshot motion{};
+        motion.currentPosition[0] = 1.0;
+
+        if (!sharing.tryWrite(motion))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), true, false);
+
+        if (!check("I302 Arrival required",
+            state.playSession.load() == 0))
+        {
+            return 1;
+        }
+
+        // 開始位置への到達を模擬する。
+        motion.currentPosition[0] = 0.0;
+
+        if (!sharing.tryWrite(motion))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), false, false);
+
+        if (!check("I303 User permission required",
+            state.playSession.load() == 0 &&
+            status.motion.valid))
+        {
+            return 1;
+        }
+
+        // 利用者による明示的な再生許可を模擬する。
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), true, false);
+
+        if (!check("I304 Playback permission",
+            state.playSession.load() == 1 &&
+            state.tryEnterPlaying(1, true, true)))
+        {
+            return 1;
+        }
+
+        // 利用者による停止操作を模擬する。
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), true, true);
+
+        if (!check("I305 Main stop request",
+            status.stopRequested &&
+            state.hasPendingStopRequest(1) &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // サーボ側の停止・参照終了を模擬する。
+        if (!state.tryEnterStoppingByRequest(1) ||
+            !state.tryNotifyReleased(1, true))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), false, false);
+
+        if (!check("I306 Main control release",
+            state.canModifyData() &&
+            watchdog.checkServoHeartbeat(
+                GetTickCount64(), 100) ==
+            ReplayHeartbeatStatus::Inactive))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I3 normal control tests: 6 passed, 0 failed\n");
+
+    // I3：異常通知による停止処理の試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus status;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 1000) ||
+            !state.tryEnterGuiding(1) ||
+            !watchdog.updateServoHeartbeat(1000) ||
+            !state.tryEnterFault(
+                1, true, ReplayFaultCode::DeviceError))
+        {
+            return 1;
+        }
+
+        // 異常通知と再生許可が同時に存在する状況を模擬する。
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 1010, true, false);
+
+        if (!check("I307 Fault notification and stop",
+            status.faultSession == 1 &&
+            status.faultCode == ReplayFaultCode::DeviceError &&
+            status.stopRequested &&
+            state.hasPendingStopRequest(1) &&
+            state.playSession.load() == 0 &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // 異常停止後の参照終了を模擬する。
+        if (!state.tryEnterStoppingFromFault(1, true) ||
+            !state.tryNotifyReleased(1, true))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 1020, false, false);
+
+        if (!check("I308 Fault stop release",
+            state.canModifyData() &&
+            watchdog.checkServoHeartbeat(1020, 100) ==
+            ReplayHeartbeatStatus::Inactive))
+        {
+            return 1;
+        }
+    }
+
+    // I3：サーボ側生存通知停止・隔離処理の試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus status;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 2000) ||
+            !state.tryEnterGuiding(1) ||
+            !watchdog.updateServoHeartbeat(2000))
+        {
+            return 1;
+        }
+
+        const std::vector<MotionSample> originalData = data;
+        const MotionSample* originalAddress = data.data();
+
+        // サーボ側の生存通知停止を模擬する。
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 2100, true, false);
+
+        if (!check("I309 Servo timeout and stop",
+            status.servoTimedOut &&
+            status.stopRequested &&
+            status.stopRequestedAt == 2100 &&
+            state.hasPendingStopRequest(1) &&
+            state.playSession.load() == 0 &&
+            state.dataLifetime ==
+            ReplayDataLifetime::Published))
+        {
+            return 1;
+        }
+
+        // 停止応答待ち上限の直前では隔離しない。
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 2299, false, false);
+
+        if (!check("I310 Stop response waiting",
+            state.dataLifetime ==
+            ReplayDataLifetime::Published &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // 停止応答待ち上限に達した場合は隔離する。
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 2300, false, false);
+
+        if (!check("I311 Stop timeout quarantine",
+            state.hasPendingStopRequest(1) &&
+            state.dataLifetime ==
+            ReplayDataLifetime::Quarantined &&
+            !prepareIntegrationTestData(state, data) &&
+            data.data() == originalAddress &&
+            equalMotionData(data, originalData)))
+        {
+            return 1;
+        }
+
+        // 生存通知の回復を模擬する。
+        if (!watchdog.updateServoHeartbeat(2310))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 2310, true, false);
+
+        if (!check("I312 No restart after heartbeat recovery",
+            watchdog.checkServoHeartbeat(2310, 100) ==
+            ReplayHeartbeatStatus::Alive &&
+            status.servoTimedOut &&
+            status.stopRequested &&
+            state.hasPendingStopRequest(1) &&
+            state.playSession.load() == 0 &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // 遅れて停止応答が得られた場合を模擬する。
+        if (!state.tryEnterStoppingByRequest(1) ||
+            !state.tryNotifyReleased(1, true))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, 2320, false, false);
+
+        if (!check("I313 Delayed release confirmation",
+            state.canModifyData() &&
+            watchdog.checkServoHeartbeat(2320, 100) ==
+            ReplayHeartbeatStatus::Inactive))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I3 abnormal control tests: 7 passed, 0 failed\n");
 
     return 0;
 }
