@@ -11495,6 +11495,153 @@ if (testReplayIntegration)
     fprintf(stderr,
         "I4 servo motion tests: 5 passed, 0 failed\n");
 
+    // 軌道データ参照の専用試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        double position[3] = { -1.0, -1.0, -1.0 };
+
+        // 未公開の軌道データを準備する。
+        if (!prepareIntegrationTestData(state, data))
+        {
+            return 1;
+        }
+
+        // 未公開データへの参照を拒否する。
+        if (!check("I413 Unpublished trajectory rejected",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 5000,
+                nullptr, nullptr, &data) &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            !servo.tryGetInitialPosition(1, position)))
+        {
+            return 1;
+        }
+
+        // 軌道データを公開し、生存監視を開始する。
+        if (!state.tryPublishData(true) ||
+            !watchdog.tryStartMonitoring(5000))
+        {
+            return 1;
+        }
+
+        watchdog.updateMainHeartbeat(5000);
+
+        // 不一致の開始要求を模擬する。
+        state.startSession.store(2);
+
+        if (!check("I414 Mismatched trajectory start rejected",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 5010,
+                nullptr, nullptr, &data) &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            !servo.tryGetInitialPosition(2, position)))
+        {
+            return 1;
+        }
+
+        // 正常な開始要求を発行する。
+        state.startSession.store(0);
+
+        if (!state.tryRequestStart(1, true))
+        {
+            return 1;
+        }
+
+        // 公開済み軌道の参照と先頭位置取得を確認する。
+        if (!check("I415 Valid trajectory reference",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 5020,
+                nullptr, nullptr, &data) &&
+            servo.trajectory == &data &&
+            servo.trajectorySession == 1 &&
+            !state.canModifyData() &&
+            servo.tryGetInitialPosition(1, position) &&
+            position[0] == data.front().position[0] &&
+            position[1] == data.front().position[1] &&
+            position[2] == data.front().position[2]))
+        {
+            return 1;
+        }
+
+        // 不一致セッションからの位置取得を拒否する。
+        if (!check("I416 Mismatched position request rejected",
+            !servo.tryGetInitialPosition(2, position)))
+        {
+            return 1;
+        }
+
+        // 空データに対する位置取得関数の防御処理を確認する。
+        {
+            std::vector<MotionSample> emptyData;
+            IntegrationServoStatus emptyServo;
+
+            emptyServo.trajectory = &emptyData;
+            emptyServo.trajectorySession = 1;
+
+            if (!check("I417 Empty trajectory rejected",
+                !emptyServo.tryGetInitialPosition(1, position)))
+            {
+                return 1;
+            }
+        }
+
+        // 正常に参照中のセッションに停止を要求する。
+        if (!state.tryRequestStop(1))
+        {
+            return 1;
+        }
+
+        // 参照解除・セッション閉鎖・終了通知を確認する。
+        if (!check("I418 Trajectory reference release",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 5030,
+                nullptr, nullptr, &data) &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            !state.canModifyData() &&
+            !servo.tryGetInitialPosition(1, position)))
+        {
+            return 1;
+        }
+
+        // メイン側で参照終了を確認し、凍結を解除する。
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+
+        // 凍結解除後のデータ変更を模擬する。
+        data.clear();
+
+        // 停止済みセッションが再参照しないことを確認する。
+        if (!check("I419 No trajectory reference after stop",
+            state.canModifyData() &&
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 5040,
+                nullptr, nullptr, &data) &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.tryGetInitialPosition(1, position)))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 trajectory reference tests: 7 passed, 0 failed\n");
+
     return 0;
 }
 
