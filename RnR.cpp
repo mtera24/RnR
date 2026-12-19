@@ -9972,6 +9972,35 @@ static void updateIntegrationMainControl(
 struct IntegrationServoStatus
 {
     uint64_t closedSession = 0;
+
+    // 参照中の読み取り専用軌道データ。
+    const std::vector<MotionSample>* trajectory = nullptr;
+
+    // 参照対象のセッション番号。
+    uint64_t trajectorySession = 0;
+
+    // 参照中の軌道の先頭位置を取得する。
+    bool tryGetInitialPosition(
+        uint64_t session,
+        double(&position)[3]) const
+    {
+        if (closedSession != 0 ||
+            session == 0 ||
+            trajectorySession != session ||
+            trajectory == nullptr ||
+            trajectory->empty())
+        {
+            return false;
+        }
+
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            position[axis] =
+                trajectory->front().position[axis];
+        }
+
+        return true;
+    }
 };
 
 // 統合試験専用の模擬デバイス状態。
@@ -9989,7 +10018,8 @@ static bool updateIntegrationServoControl(
     IntegrationServoStatus& status,
     uint64_t now,
     ReplayMotionSharing* sharing = nullptr,
-    const IntegrationDeviceState* device = nullptr)
+    const IntegrationDeviceState* device = nullptr,
+    const std::vector<MotionSample>* trajectory = nullptr)
 {
     // オフライン試験専用の生存監視上限。
     constexpr uint64_t MAIN_TIMEOUT_MS = 100;
@@ -10028,9 +10058,16 @@ static bool updateIntegrationServoControl(
     // 停止要求がない場合のみ開始要求を受理する。
     if (!state.hasPendingStopRequest(session))
     {
-        state.tryEnterGuiding(session);
+        if (state.tryEnterGuiding(session))
+        {
+            // 開始要求を受理したセッションの軌道を参照する。
+            if (trajectory != nullptr)
+            {
+                status.trajectory = trajectory;
+                status.trajectorySession = session;
+            }
+        }
     }
-
     // Guiding中のデバイス状態取得異常を通知する。
     if (state.progress.load(
         std::memory_order_seq_cst) ==
@@ -10065,7 +10102,10 @@ static bool updateIntegrationServoControl(
         std::memory_order_seq_cst) ==
         ReplayProgress::Stopping)
     {
-        // 現段階では軌道データを参照していない。
+        // 軌道データの参照を終了する。
+        status.trajectory = nullptr;
+        status.trajectorySession = 0;
+
         // セッションを恒久的に終了扱いとする。
         status.closedSession = session;
 
