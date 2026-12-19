@@ -9974,13 +9974,22 @@ struct IntegrationServoStatus
     uint64_t closedSession = 0;
 };
 
+// 統合試験専用の模擬デバイス状態。
+struct IntegrationDeviceState
+{
+    double position[3] = {};
+    bool readSucceeded = true;
+};
+
 // サーボ側基本制御処理の1反復を実行する。
 // true：処理継続、false：セッション終了。
 static bool updateIntegrationServoControl(
     ReplayStateManagement& state,
     ReplayWatchdog& watchdog,
     IntegrationServoStatus& status,
-    uint64_t now)
+    uint64_t now,
+    ReplayMotionSharing* sharing = nullptr,
+    const IntegrationDeviceState* device = nullptr)
 {
     // オフライン試験専用の生存監視上限。
     constexpr uint64_t MAIN_TIMEOUT_MS = 100;
@@ -10016,6 +10025,26 @@ static bool updateIntegrationServoControl(
             ReplayFaultCode::MainHeartbeatLost);
     }
 
+    // 停止要求がない場合のみ開始要求を受理する。
+    if (!state.hasPendingStopRequest(session))
+    {
+        state.tryEnterGuiding(session);
+    }
+
+    // Guiding中のデバイス状態取得異常を通知する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Guiding &&
+        !state.hasPendingStopRequest(session) &&
+        device != nullptr &&
+        !device->readSucceeded)
+    {
+        state.tryEnterFault(
+            session,
+            true,
+            ReplayFaultCode::DeviceError);
+    }
+
     // 異常状態から停止処理へ移行する。
     if (state.progress.load(
         std::memory_order_seq_cst) ==
@@ -10047,8 +10076,26 @@ static bool updateIntegrationServoControl(
         return false;
     }
 
-    // 有効な開始要求を受理する。
-    state.tryEnterGuiding(session);
+    // Guiding中の運動状態を非待機で共有する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Guiding &&
+        !state.hasPendingStopRequest(session) &&
+        sharing != nullptr &&
+        device != nullptr &&
+        device->readSucceeded)
+    {
+        ReplayMotionSnapshot motion{};
+
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            motion.currentPosition[axis] =
+                device->position[axis];
+        }
+
+        // ロック取得失敗はデバイス異常としない。
+        sharing->tryWrite(motion);
+    }
 
     return true;
 }
@@ -11280,6 +11327,133 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 basic servo control tests: 7 passed, 0 failed\n");
+
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        ReplayMotionSnapshot motion{};
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 4000))
+        {
+            return 1;
+        }
+
+        // 正常な現在位置を共有する。
+        device.position[0] = 1.0;
+        device.position[1] = 2.0;
+        device.position[2] = 3.0;
+
+        const uint64_t beforeWrite = GetTickCount64();
+
+        if (!check("I408 Servo motion sharing",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 4010,
+                &sharing, &device) &&
+            sharing.tryRead(motion) &&
+            motion.valid &&
+            motion.currentPosition[0] == 1.0 &&
+            motion.currentPosition[1] == 2.0 &&
+            motion.currentPosition[2] == 3.0 &&
+            motion.updateSequence == 1 &&
+            motion.updatedAt >= beforeWrite &&
+            motion.updatedAt <= GetTickCount64()))
+        {
+            return 1;
+        }
+
+        // 位置を変更して再度共有する。
+        const uint64_t previousTime = motion.updatedAt;
+        device.position[0] = 4.0;
+
+        if (!check("I409 Servo motion update",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 4020,
+                &sharing, &device) &&
+            sharing.tryRead(motion) &&
+            motion.currentPosition[0] == 4.0 &&
+            motion.updateSequence == 2 &&
+            motion.updatedAt >= previousTime &&
+            motion.updatedAt <= GetTickCount64()))
+        {
+            return 1;
+        }
+
+        // 別スレッドから共有更新を試み、
+        // ロック競合による更新失敗を模擬する。
+        const uint64_t lastUpdateTime = motion.updatedAt;
+        device.position[0] = 5.0;
+        bool continued = false;
+
+        AcquireSRWLockExclusive(&sharing.lock);
+
+        std::thread worker([&]()
+            {
+                continued = updateIntegrationServoControl(
+                    state, watchdog, servo, 4030,
+                    &sharing, &device);
+            });
+
+        worker.join();
+
+        ReleaseSRWLockExclusive(&sharing.lock);
+
+        if (!check("I410 Motion contention is not device fault",
+            continued &&
+            !state.hasFaultNotification() &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            sharing.tryRead(motion) &&
+            motion.updateSequence == 2 &&
+            motion.updatedAt == lastUpdateTime &&
+            motion.currentPosition[0] == 4.0))
+        {
+            return 1;
+        }
+
+        // デバイス状態取得異常を模擬する。
+        device.readSucceeded = false;
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        if (!check("I411 Device read failure and stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 4040,
+                &sharing, &device) &&
+            state.getFaultNotification(
+                faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::DeviceError &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            sharing.tryRead(motion) &&
+            motion.updateSequence == 2))
+        {
+            return 1;
+        }
+
+        // デバイス状態が回復しても更新を再開しない。
+        device.readSucceeded = true;
+
+        if (!check("I412 No motion update after stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 4050,
+                &sharing, &device) &&
+            sharing.tryRead(motion) &&
+            motion.updateSequence == 2 &&
+            motion.updatedAt == lastUpdateTime &&
+            motion.currentPosition[0] == 4.0))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 servo motion tests: 5 passed, 0 failed\n");
 
     return 0;
 }
