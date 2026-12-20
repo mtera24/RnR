@@ -9979,6 +9979,12 @@ struct IntegrationServoStatus
     // 参照対象のセッション番号。
     uint64_t trajectorySession = 0;
 
+    // Guiding時の目標位置。
+    double targetPosition[3] = {};
+
+    // 目標位置の有効性。
+    bool targetValid = false;
+
     // 参照中の軌道の先頭位置を取得する。
     bool tryGetInitialPosition(
         uint64_t session,
@@ -10065,6 +10071,21 @@ static bool updateIntegrationServoControl(
             {
                 status.trajectory = trajectory;
                 status.trajectorySession = session;
+
+                // 軌道先頭位置をGuiding時の目標位置とする。
+                status.targetValid =
+                    status.tryGetInitialPosition(
+                        session,
+                        status.targetPosition);
+
+                // 目標位置を取得できない場合は異常停止する。
+                if (!status.targetValid)
+                {
+                    state.tryEnterFault(
+                        session,
+                        true,
+                        ReplayFaultCode::SafetyViolation);
+                }
             }
         }
     }
@@ -10102,6 +10123,9 @@ static bool updateIntegrationServoControl(
         std::memory_order_seq_cst) ==
         ReplayProgress::Stopping)
     {
+        // 目標位置を無効化する。
+        status.targetValid = false;
+
         // 軌道データの参照を終了する。
         status.trajectory = nullptr;
         status.trajectorySession = 0;
@@ -11641,6 +11665,83 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 trajectory reference tests: 7 passed, 0 failed\n");
+
+    // Guiding時の目標位置管理の正常系試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        if (!check("I420 Initial target invalid",
+            !servo.targetValid))
+        {
+            return 1;
+        }
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 6000))
+        {
+            return 1;
+        }
+
+        // 初期値のままでは合格しないようにする。
+        servo.targetPosition[0] = -1.0;
+        servo.targetPosition[1] = -1.0;
+        servo.targetPosition[2] = -1.0;
+
+        if (!check("I421 Guiding target initialized",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 6010,
+                nullptr, nullptr, &data) &&
+            servo.targetValid &&
+            servo.targetPosition[0] == data.front().position[0] &&
+            servo.targetPosition[1] == data.front().position[1] &&
+            servo.targetPosition[2] == data.front().position[2]))
+        {
+            return 1;
+        }
+
+        if (!check("I423 Guiding target maintained",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 6020) &&
+            servo.targetValid &&
+            servo.targetPosition[0] == data.front().position[0] &&
+            servo.targetPosition[1] == data.front().position[1] &&
+            servo.targetPosition[2] == data.front().position[2]))
+        {
+            return 1;
+        }
+
+        if (!state.tryRequestStop(1))
+        {
+            return 1;
+        }
+
+        if (!check("I424 Target invalidated on stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 6030,
+                nullptr, nullptr, &data) &&
+            !servo.targetValid &&
+            servo.trajectory == nullptr &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+
+        if (!check("I426 No target after stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 6040,
+                nullptr, nullptr, &data) &&
+            !servo.targetValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Guiding target normal tests: 5 passed, 0 failed\n");
 
     return 0;
 }
