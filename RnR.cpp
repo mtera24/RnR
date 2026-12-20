@@ -11875,6 +11875,148 @@ if (testReplayIntegration)
         "I4 Guiding target abnormal and compatibility tests: "
         "3 passed, 0 failed\n");
 
+    // Guiding時の目標位置共有試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        ReplayMotionSnapshot motion{};
+        std::vector<MotionSample> data;
+
+        if (!prepareIntegrationTestData(state, data))
+        {
+            return 1;
+        }
+
+        // 公開前に軌道全体を平行移動する。
+        // 座標の初期値だけでは試験に合格しないようにする。
+        for (auto& sample : data)
+        {
+            sample.position[0] += 10.0;
+            sample.position[1] += 20.0;
+            sample.position[2] += 30.0;
+        }
+
+        // 共有情報が初期状態では無効であることを確認する。
+        if (!sharing.tryRead(motion) ||
+            motion.valid ||
+            motion.targetValid)
+        {
+            return 1;
+        }
+
+        // 専用試験用の軌道を公開する。
+        if (!state.tryPublishData(true) ||
+            !watchdog.tryStartMonitoring(10000))
+        {
+            return 1;
+        }
+
+        watchdog.updateMainHeartbeat(10000);
+
+        if (!state.tryRequestStart(1, true))
+        {
+            return 1;
+        }
+
+        device.position[0] = 1.0;
+        device.position[1] = 2.0;
+        device.position[2] = 3.0;
+
+        if (!check("I422 Guiding target motion sharing",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 10010,
+                &sharing, &device, &data) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            servo.targetValid &&
+            sharing.tryRead(motion) &&
+            motion.valid &&
+            motion.targetValid &&
+            motion.updateSequence == 1 &&
+            motion.targetPosition[0] == 10.0 &&
+            motion.targetPosition[1] == 20.0 &&
+            motion.targetPosition[2] == 30.0 &&
+            motion.targetPosition[0] == servo.targetPosition[0] &&
+            motion.targetPosition[1] == servo.targetPosition[1] &&
+            motion.targetPosition[2] == servo.targetPosition[2] &&
+            motion.currentPosition[0] == 1.0 &&
+            motion.currentPosition[1] == 2.0 &&
+            motion.currentPosition[2] == 3.0))
+        {
+            return 1;
+        }
+
+        // 正常停止して軌道参照を終了する。
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 10020,
+                &sharing, &device, &data) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    // 軌道データ省略時の運動状態共有試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        ReplayMotionSnapshot motion{};
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 11000))
+        {
+            return 1;
+        }
+
+        device.position[0] = 4.0;
+        device.position[1] = 5.0;
+        device.position[2] = 6.0;
+
+        // 軌道データを省略して運動状態を共有する。
+        if (!check("I429 Motion sharing without trajectory",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 11010,
+                &sharing, &device) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            !servo.targetValid &&
+            servo.trajectory == nullptr &&
+            sharing.tryRead(motion) &&
+            motion.valid &&
+            !motion.targetValid &&
+            motion.updateSequence == 1 &&
+            motion.currentPosition[0] == 4.0 &&
+            motion.currentPosition[1] == 5.0 &&
+            motion.currentPosition[2] == 6.0 &&
+            !state.hasFaultNotification()))
+        {
+            return 1;
+        }
+
+        // 正常停止と公開解除を確認する。
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 11020,
+                &sharing, &device) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Guiding target sharing tests: 2 passed, 0 failed\n");
+
     return 0;
 }
 
