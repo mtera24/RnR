@@ -9988,6 +9988,27 @@ struct IntegrationServoStatus
     // 目標位置の有効性。
     bool targetValid = false;
 
+    // 再生開始時刻。
+    uint64_t playbackStartedAt = 0;
+
+    // 前回の再生時刻。
+    uint64_t playbackLastAt = 0;
+
+    // 再生経過時間。
+    uint64_t playbackElapsedMs = 0;
+
+    // 再生時間管理の有効性。
+    bool playbackTimeValid = false;
+
+    // 再生時間管理情報を無効化・初期化する。
+    void resetPlaybackTime()
+    {
+        playbackTimeValid = false;
+        playbackStartedAt = 0;
+        playbackLastAt = 0;
+        playbackElapsedMs = 0;
+    }
+
     // 参照中の軌道の先頭位置を取得する。
     bool tryGetInitialPosition(
         uint64_t session,
@@ -10128,6 +10149,9 @@ static bool updateIntegrationServoControl(
     {
         // 目標位置を無効化する。
         status.targetValid = false;
+
+        // 再生時間管理情報を無効化・初期化する。
+        status.resetPlaybackTime();
 
         // 軌道データの参照を終了する。
         status.trajectory = nullptr;
@@ -12016,6 +12040,159 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Guiding target sharing tests: 2 passed, 0 failed\n");
+
+    // 再生時間管理情報の初期状態・初期化試験。
+    {
+        IntegrationServoStatus servo;
+
+        if (!check("I441-A Initial playback time invalid",
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0))
+        {
+            return 1;
+        }
+
+        // 初期値のままでは合格しないようにする。
+        servo.playbackStartedAt = 1000;
+        servo.playbackLastAt = 1020;
+        servo.playbackElapsedMs = 20;
+        servo.playbackTimeValid = true;
+
+        servo.resetPlaybackTime();
+
+        if (!check("I441-B Playback time reset",
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0))
+        {
+            return 1;
+        }
+    }
+
+    // 正常停止時の再生時間管理初期化試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // 正常にGuidingを開始する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 12000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 12010,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Guiding)
+        {
+            return 1;
+        }
+
+        // 有効な再生時間管理情報を模擬する。
+        servo.playbackStartedAt = 12010;
+        servo.playbackLastAt = 12020;
+        servo.playbackElapsedMs = 10;
+        servo.playbackTimeValid = true;
+
+        if (!state.tryRequestStop(1))
+        {
+            return 1;
+        }
+
+        if (!check("I441-C Playback time reset on stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 12030,
+                nullptr, &device, &data) &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            servo.closedSession == 1 &&
+            servo.trajectory == nullptr &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 12040,
+                nullptr, &device, &data) &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    // 異常停止時の再生時間管理初期化試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // 正常にGuidingを開始する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 13000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 13010,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Guiding)
+        {
+            return 1;
+        }
+
+        // 有効な再生時間管理情報を模擬する。
+        servo.playbackStartedAt = 13010;
+        servo.playbackLastAt = 13020;
+        servo.playbackElapsedMs = 10;
+        servo.playbackTimeValid = true;
+
+        // デバイス状態取得異常を発生させる。
+        device.readSucceeded = false;
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        if (!check("I441-D Playback time reset on fault",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 13030,
+                nullptr, &device, &data) &&
+            state.getFaultNotification(faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::DeviceError &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            servo.trajectory == nullptr &&
+            servo.closedSession == 1 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Playback time reset tests: 4 passed, 0 failed\n");
 
     return 0;
 }
