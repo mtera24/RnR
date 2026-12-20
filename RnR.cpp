@@ -10113,10 +10113,12 @@ static bool updateIntegrationServoControl(
             }
         }
     }
-    // Guiding中のデバイス状態取得異常を通知する。
-    if (state.progress.load(
-        std::memory_order_seq_cst) ==
-        ReplayProgress::Guiding &&
+    // Guiding中・Playing中のデバイス状態取得異常を通知する。
+    const ReplayProgress currentProgress =
+        state.progress.load(std::memory_order_seq_cst);
+
+    if ((currentProgress == ReplayProgress::Guiding ||
+        currentProgress == ReplayProgress::Playing) &&
         !state.hasPendingStopRequest(session) &&
         device != nullptr &&
         !device->readSucceeded)
@@ -10125,6 +10127,69 @@ static bool updateIntegrationServoControl(
             session,
             true,
             ReplayFaultCode::DeviceError);
+    }
+
+    // 再生許可と最新のデバイス位置を確認する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Guiding &&
+        !state.hasPendingStopRequest(session) &&
+        !state.hasFaultNotification() &&
+        state.playSession.load(
+            std::memory_order_seq_cst) == session &&
+        status.trajectory != nullptr &&
+        device != nullptr &&
+        device->readSucceeded)
+    {
+        double initialPosition[3] = {};
+
+        // 軌道参照と目標位置の有効性を確認する。
+        if (!status.targetValid ||
+            !status.tryGetInitialPosition(
+                session, initialPosition) ||
+            status.playbackTimeValid ||
+            now == ReplayWatchdog::UNINITIALIZED)
+        {
+            state.tryEnterFault(
+                session,
+                true,
+                ReplayFaultCode::SafetyViolation);
+        }
+        else
+        {
+            // 開始位置までの距離の二乗を計算する。
+            double distanceSquared = 0.0;
+
+            for (int axis = 0; axis < 3; ++axis)
+            {
+                const double difference =
+                    device->position[axis] -
+                    initialPosition[axis];
+
+                distanceSquared += difference * difference;
+            }
+
+            // オフライン試験専用の到達許容距離。
+            constexpr double ARRIVAL_DISTANCE_MM = 0.1;
+
+            const bool arrived =
+                distanceSquared <=
+                ARRIVAL_DISTANCE_MM * ARRIVAL_DISTANCE_MM;
+
+            // 停止要求を再確認してからPlayingへ遷移する。
+            if (!state.hasPendingStopRequest(session) &&
+                state.tryEnterPlaying(session, arrived, true))
+            {
+                // Playing遷移直後にも停止要求を確認する。
+                if (!state.hasPendingStopRequest(session))
+                {
+                    status.playbackStartedAt = now;
+                    status.playbackLastAt = now;
+                    status.playbackElapsedMs = 0;
+                    status.playbackTimeValid = true;
+                }
+            }
+        }
     }
 
     // 異常状態から停止処理へ移行する。
@@ -12193,6 +12258,283 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Playback time reset tests: 4 passed, 0 failed\n");
+
+    // Playing遷移と再生時間管理の正常系試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 14000))
+        {
+            return 1;
+        }
+
+        // 開始位置に到達しても再生許可がなければ遷移しない。
+        if (!check("I431 No playback permission",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 14010,
+                nullptr, &device, &data) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            !servo.playbackTimeValid))
+        {
+            return 1;
+        }
+
+        if (!state.tryRequestPlay(1, true))
+        {
+            return 1;
+        }
+
+        // 再生許可後に開始位置から離れる。
+        device.position[0] = 1.0;
+
+        if (!check("I432 Departure after permission",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 14020,
+                nullptr, &device, &data) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            state.playSession.load() == 1 &&
+            !servo.playbackTimeValid))
+        {
+            return 1;
+        }
+
+        // 開始位置へ再到達する。
+        device.position[0] = 0.0;
+
+        if (!check("I430/I433 Playing on arrival",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 14030,
+                nullptr, &device, &data) &&
+            state.progress.load() == ReplayProgress::Playing))
+        {
+            return 1;
+        }
+
+        if (!check("I436 Playback time initialized",
+            servo.playbackTimeValid &&
+            servo.playbackStartedAt == 14030 &&
+            servo.playbackLastAt == 14030 &&
+            servo.playbackElapsedMs == 0))
+        {
+            return 1;
+        }
+
+        // 次の反復で開始時刻を再設定しない。
+        if (!check("I440 Playback start time retained",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 14040,
+                nullptr, &device, &data) &&
+            state.progress.load() == ReplayProgress::Playing &&
+            servo.playbackTimeValid &&
+            servo.playbackStartedAt == 14030))
+        {
+            return 1;
+        }
+
+        // 実際にPlayingへ遷移した状態から停止する。
+        if (!state.tryRequestStop(1) ||
+            !check("I441-E Stop during Playing",
+                !updateIntegrationServoControl(
+                    state, watchdog, servo, 14050,
+                    nullptr, &device, &data) &&
+                state.progress.load() == ReplayProgress::Stopped &&
+                !servo.playbackTimeValid &&
+                servo.playbackStartedAt == 0 &&
+                servo.playbackLastAt == 0 &&
+                servo.playbackElapsedMs == 0 &&
+                state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Playing normal tests: 6 passed, 0 failed\n");
+
+    // Playing遷移時の停止要求・異常優先試験。
+    for (int testCase = 0; testCase < 2; ++testCase)
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 15000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 15010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true))
+        {
+            return 1;
+        }
+
+        // 再生許可後に停止要求またはデバイス異常を発生させる。
+        if (testCase == 0)
+        {
+            if (!state.tryRequestStop(1))
+            {
+                return 1;
+            }
+        }
+        else
+        {
+            device.readSucceeded = false;
+        }
+
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo, 15020,
+                nullptr, &device, &data);
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        const bool faultCorrect =
+            testCase == 0
+            ? !state.hasFaultNotification()
+            : state.getFaultNotification(
+                faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::DeviceError;
+
+        if (!check(
+            testCase == 0
+            ? "I434 Stop takes priority over Playing"
+            : "I435 Fault takes priority over Playing",
+            !continued &&
+            faultCorrect &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Playing stop priority tests: 2 passed, 0 failed\n");
+
+    // 軌道情報・デバイス情報欠落時の遷移拒否試験。
+    for (int testCase = 0; testCase < 2; ++testCase)
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const auto* testTrajectory =
+            testCase == 0 ? nullptr : &data;
+
+        const auto* testDevice =
+            testCase == 1 ? nullptr : &device;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 16000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 16010,
+                nullptr, testDevice, testTrajectory) ||
+            !state.tryRequestPlay(1, true))
+        {
+            return 1;
+        }
+
+        if (!check(
+            testCase == 0
+            ? "I442-A Missing trajectory"
+            : "I442-B Missing device",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 16020,
+                nullptr, testDevice, testTrajectory) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            !servo.playbackTimeValid &&
+            !state.hasFaultNotification()))
+        {
+            return 1;
+        }
+
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 16030,
+                nullptr, testDevice, testTrajectory) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    // 時刻0でのPlaying遷移試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 0) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 0,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true))
+        {
+            return 1;
+        }
+
+        if (!check("I436-B Valid zero start time",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 0,
+                nullptr, &device, &data) &&
+            state.progress.load() == ReplayProgress::Playing &&
+            servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0))
+        {
+            return 1;
+        }
+
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 1,
+                nullptr, &device, &data) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Playing compatibility tests: 3 passed, 0 failed\n");
 
     return 0;
 }
