@@ -689,6 +689,9 @@ struct ReplayMotionSnapshot
     double currentPosition[3] = {};
     double targetPosition[3] = {};
 
+    // 目標位置の有効性。
+    bool targetValid = false;
+
     uint64_t elapsedTimeMs = 0;
     uint64_t sampleIndex = 0;
     uint64_t updatedAt = 0;
@@ -10155,7 +10158,13 @@ static bool updateIntegrationServoControl(
         {
             motion.currentPosition[axis] =
                 device->position[axis];
+
+            motion.targetPosition[axis] =
+                status.targetPosition[axis];
         }
+
+        // 目標位置の有効性も共有する。
+        motion.targetValid = status.targetValid;
 
         // ロック取得失敗はデバイス異常としない。
         sharing->tryWrite(motion);
@@ -11742,6 +11751,129 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Guiding target normal tests: 5 passed, 0 failed\n");
+
+    // 異常停止時の目標位置無効化試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // 正常にGuidingを開始する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 7000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 7010,
+                nullptr, &device, &data) ||
+            !servo.targetValid ||
+            state.progress.load() != ReplayProgress::Guiding)
+        {
+            return 1;
+        }
+
+        // デバイス状態取得異常を発生させる。
+        device.readSucceeded = false;
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        if (!check("I425 Target invalidated on device fault",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 7020,
+                nullptr, &device, &data) &&
+            state.getFaultNotification(faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::DeviceError &&
+            !servo.targetValid &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+    }
+
+    // 先頭位置取得失敗時の異常停止試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> emptyData;
+
+        // 空の軌道データが公開された異常状態を模擬する。
+        if (!state.tryPublishData(true) ||
+            !watchdog.tryStartMonitoring(8000))
+        {
+            return 1;
+        }
+
+        watchdog.updateMainHeartbeat(8000);
+
+        if (!state.tryRequestStart(1, true))
+        {
+            return 1;
+        }
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        if (!check("I427 Initial position failure and stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 8010,
+                nullptr, nullptr, &emptyData) &&
+            state.getFaultNotification(faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::SafetyViolation &&
+            !servo.targetValid &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+    }
+
+    // 軌道データ省略時の互換性試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 9000))
+        {
+            return 1;
+        }
+
+        // 軌道データを渡さずにGuidingを開始する。
+        if (!check("I428 Target invalid without trajectory",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 9010) &&
+            state.progress.load() == ReplayProgress::Guiding &&
+            !servo.targetValid &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            !state.hasFaultNotification() &&
+            state.tryRequestStop(1) &&
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 9020) &&
+            !servo.targetValid &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Guiding target abnormal and compatibility tests: "
+        "3 passed, 0 failed\n");
 
     return 0;
 }
