@@ -10074,8 +10074,19 @@ static bool updateIntegrationServoControl(
         return true;
     }
 
-    // メイン側生存監視異常を通知する。
-    if (watchdog.checkMainHeartbeat(
+    // 無効な時刻を生存監視に使用しない。
+    if (now == ReplayWatchdog::UNINITIALIZED)
+    {
+        if (!state.hasPendingStopRequest(session))
+        {
+            state.tryEnterFault(
+                session,
+                true,
+                ReplayFaultCode::SafetyViolation);
+        }
+    }
+    // 有効な時刻でメイン側生存監視を行う。
+    else if (watchdog.checkMainHeartbeat(
         now, MAIN_TIMEOUT_MS) ==
         ReplayHeartbeatStatus::TimedOut)
     {
@@ -10189,6 +10200,33 @@ static bool updateIntegrationServoControl(
                     status.playbackTimeValid = true;
                 }
             }
+        }
+    }
+
+    // Playing中の再生経過時間を更新する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Playing &&
+        !state.hasPendingStopRequest(session) &&
+        !state.hasFaultNotification())
+    {
+        // 時刻の有効性と単調増加性を確認する。
+        if (!status.playbackTimeValid ||
+            now == ReplayWatchdog::UNINITIALIZED ||
+            now < status.playbackLastAt ||
+            now < status.playbackStartedAt)
+        {
+            state.tryEnterFault(
+                session,
+                true,
+                ReplayFaultCode::SafetyViolation);
+        }
+        else
+        {
+            status.playbackElapsedMs =
+                now - status.playbackStartedAt;
+
+            status.playbackLastAt = now;
         }
     }
 
@@ -12535,6 +12573,304 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Playing compatibility tests: 3 passed, 0 failed\n");
+
+    // 未初期化専用時刻によるPlaying遷移拒否試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 17000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 17010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true))
+        {
+            return 1;
+        }
+
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo,
+                ReplayWatchdog::UNINITIALIZED,
+                nullptr, &device, &data);
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        if (!check("I439 Invalid playback start time",
+            !continued &&
+            state.getFaultNotification(
+                faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::SafetyViolation &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.playbackTimeValid &&
+            servo.trajectory == nullptr &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Invalid time tests: 1 passed, 0 failed\n");
+
+    // Playing中のデバイス異常停止試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // 正常にPlayingへ遷移させる。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 18000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 18010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 18020,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing ||
+            !servo.playbackTimeValid)
+        {
+            return 1;
+        }
+
+        // Playing中にデバイス状態取得異常を発生させる。
+        device.readSucceeded = false;
+
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo, 18030,
+                nullptr, &device, &data);
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        const bool stoppedCorrectly =
+            !continued &&
+            state.getFaultNotification(
+                faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::DeviceError &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1;
+
+        // デバイス状態が回復しても再開しない。
+        device.readSucceeded = true;
+
+        const bool restarted =
+            updateIntegrationServoControl(
+                state, watchdog, servo, 18040,
+                nullptr, &device, &data);
+
+        if (!check("I441-F Device fault during Playing",
+            stoppedCorrectly &&
+            !restarted &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.playbackTimeValid &&
+            servo.trajectory == nullptr))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Playing device fault tests: 1 passed, 0 failed\n");
+
+    // Playing中の経過時間更新試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 19000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 19010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 19020,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing)
+        {
+            return 1;
+        }
+
+        // 現在時刻と期待する経過時間。
+        const uint64_t times[] = {
+            19025, 19035, 19035, 19045
+        };
+
+        const uint64_t expected[] = {
+            5, 15, 15, 25
+        };
+
+        bool correct = true;
+
+        for (int i = 0; i < 4; ++i)
+        {
+            if (!updateIntegrationServoControl(
+                state, watchdog, servo, times[i],
+                nullptr, &device, &data) ||
+                !servo.playbackTimeValid ||
+                servo.playbackStartedAt != 19020 ||
+                servo.playbackLastAt != times[i] ||
+                servo.playbackElapsedMs != expected[i] ||
+                state.progress.load() != ReplayProgress::Playing ||
+                state.hasFaultNotification())
+            {
+                correct = false;
+                break;
+            }
+        }
+
+        if (!check("I437 Playback elapsed time updates",
+            correct))
+        {
+            return 1;
+        }
+
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 19050,
+                nullptr, &device, &data) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Elapsed time normal tests: 1 passed, 0 failed\n");
+
+    // Playing中の時間管理異常試験。
+    const char* elapsedFaultTests[] = {
+        "I438 Playback time reversal",
+        "I438-B Invalid playback time state",
+        "I439-B Invalid time during Playing"
+    };
+
+    for (int i = 0; i < 3; ++i)
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // 正常にPlayingへ遷移し、経過時間を更新する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 20000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 20010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 20020,
+                nullptr, &device, &data) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 20030,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing ||
+            !servo.playbackTimeValid ||
+            servo.playbackElapsedMs != 10)
+        {
+            return 1;
+        }
+
+        uint64_t now = 20040;
+
+        // 試験ごとに異なる時間管理異常を発生させる。
+        if (i == 0)
+        {
+            // 前回時刻より前の時刻を与える。
+            now = 20025;
+        }
+        else if (i == 1)
+        {
+            // 時間管理情報を意図的に無効化する。
+            servo.playbackTimeValid = false;
+        }
+        else
+        {
+            // 未初期化専用時刻を与える。
+            now = ReplayWatchdog::UNINITIALIZED;
+        }
+
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo, now,
+                nullptr, &device, &data);
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        if (!check(elapsedFaultTests[i],
+            !continued &&
+            state.getFaultNotification(
+                faultSession, faultCode) &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::SafetyViolation &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            !servo.targetValid &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Elapsed time fault tests: 3 passed, 0 failed\n");
 
     return 0;
 }
