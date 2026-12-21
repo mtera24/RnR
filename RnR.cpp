@@ -10000,6 +10000,19 @@ struct IntegrationServoStatus
     // 再生時間管理の有効性。
     bool playbackTimeValid = false;
 
+    // 再生中の補間区間の始点番号。
+    size_t playbackSampleIndex = 0;
+
+    // 補間区間管理情報の有効性。
+    bool playbackSampleValid = false;
+
+    // 補間区間管理情報を無効化・初期化する。
+    void resetPlaybackSample()
+    {
+        playbackSampleValid = false;
+        playbackSampleIndex = 0;
+    }
+
     // 再生時間管理情報を無効化・初期化する。
     void resetPlaybackTime()
     {
@@ -10154,11 +10167,14 @@ static bool updateIntegrationServoControl(
     {
         double initialPosition[3] = {};
 
-        // 軌道参照と目標位置の有効性を確認する。
+        // 軌道参照・目標位置・再生管理情報を確認する。
         if (!status.targetValid ||
             !status.tryGetInitialPosition(
                 session, initialPosition) ||
+            status.trajectory->size() < 2 ||
+            status.trajectory->size() > MAX_RESAMPLED_SAMPLES ||
             status.playbackTimeValid ||
+            status.playbackSampleValid ||
             now == ReplayWatchdog::UNINITIALIZED)
         {
             state.tryEnterFault(
@@ -10198,6 +10214,10 @@ static bool updateIntegrationServoControl(
                     status.playbackLastAt = now;
                     status.playbackElapsedMs = 0;
                     status.playbackTimeValid = true;
+
+                    // 最初の補間区間を有効化する。
+                    status.playbackSampleIndex = 0;
+                    status.playbackSampleValid = true;
                 }
             }
         }
@@ -10252,6 +10272,9 @@ static bool updateIntegrationServoControl(
     {
         // 目標位置を無効化する。
         status.targetValid = false;
+
+        // 補間区間管理情報を無効化・初期化する。
+        status.resetPlaybackSample();
 
         // 再生時間管理情報を無効化・初期化する。
         status.resetPlaybackTime();
@@ -12311,13 +12334,23 @@ if (testReplayIntegration)
             return 1;
         }
 
+        // 区間管理情報の初期状態を確認する。
+        if (!check("I443-A Initial sample index invalid",
+            servo.playbackSampleIndex == 0 &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+
         // 開始位置に到達しても再生許可がなければ遷移しない。
         if (!check("I431 No playback permission",
             updateIntegrationServoControl(
                 state, watchdog, servo, 14010,
                 nullptr, &device, &data) &&
             state.progress.load() == ReplayProgress::Guiding &&
-            !servo.playbackTimeValid))
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0))
         {
             return 1;
         }
@@ -12341,6 +12374,17 @@ if (testReplayIntegration)
             return 1;
         }
 
+        // Guiding中は区間管理情報を有効化しない。
+        if (!check("I443-B Sample index invalid during Guiding",
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0))
+        {
+            return 1;
+        }
+
+        // 初期化処理の実行を確認するための試験用初期値。
+        servo.playbackSampleIndex = 1;
+
         // 開始位置へ再到達する。
         device.position[0] = 0.0;
 
@@ -12362,6 +12406,17 @@ if (testReplayIntegration)
             return 1;
         }
 
+        // Playing遷移時の区間管理情報初期化を確認する。
+        if (!check("I443-C Sample index initialized",
+            servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0))
+        {
+            return 1;
+        }
+
+        // 区間移動後の状態を模擬する。
+        servo.playbackSampleIndex = 1;
+
         // 次の反復で開始時刻を再設定しない。
         if (!check("I440 Playback start time retained",
             updateIntegrationServoControl(
@@ -12370,6 +12425,14 @@ if (testReplayIntegration)
             state.progress.load() == ReplayProgress::Playing &&
             servo.playbackTimeValid &&
             servo.playbackStartedAt == 14030))
+        {
+            return 1;
+        }
+
+        // Playing継続中は区間番号を再初期化しない。
+        if (!check("I443-D Sample index retained",
+            servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 1))
         {
             return 1;
         }
@@ -12390,6 +12453,26 @@ if (testReplayIntegration)
             return 1;
         }
 
+        // 通常停止時に区間管理情報が無効化される。
+        if (!check("I443-E Sample index reset on stop",
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0))
+        {
+            return 1;
+        }
+
+        // 停止後に再度呼び出しても有効化されない。
+        if (!check("I443-F Sample index remains invalid after stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 14060,
+                nullptr, &device, &data) &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0 &&
+            state.progress.load() == ReplayProgress::Stopped))
+        {
+            return 1;
+        }
+
         if (!state.tryReleaseData())
         {
             return 1;
@@ -12399,7 +12482,7 @@ if (testReplayIntegration)
     }
 
     fprintf(stderr,
-        "I4 Playing normal tests: 6 passed, 0 failed\n");
+        "I4 Playing normal and sample index tests: 12 passed, 0 failed\n");
 
     // Playing遷移時の停止要求・異常優先試験。
     for (int testCase = 0; testCase < 2; ++testCase)
@@ -12651,6 +12734,15 @@ if (testReplayIntegration)
             return 1;
         }
 
+        // 区間管理情報が有効化されていることを確認する。
+        if (!servo.playbackSampleValid)
+        {
+            return 1;
+        }
+
+        // 区間移動後の状態を模擬する。
+        servo.playbackSampleIndex = 1;
+
         // Playing中にデバイス状態取得異常を発生させる。
         device.readSucceeded = false;
 
@@ -12679,6 +12771,15 @@ if (testReplayIntegration)
             servo.closedSession == 1 &&
             state.releasedSession.load() == 1;
 
+        // 異常停止直後の区間管理情報を確認する。
+        if (!check("I443-G Sample index reset on fault",
+            stoppedCorrectly &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0))
+        {
+            return 1;
+        }
+
         // デバイス状態が回復しても再開しない。
         device.readSucceeded = true;
 
@@ -12706,7 +12807,7 @@ if (testReplayIntegration)
     }
 
     fprintf(stderr,
-        "I4 Playing device fault tests: 1 passed, 0 failed\n");
+        "I4 Playing device fault tests: 2 passed, 0 failed\n");
 
     // Playing中の経過時間更新試験。
     {
