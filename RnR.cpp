@@ -10478,6 +10478,42 @@ static bool updateIntegrationServoControl(
         }
     }
 
+    // Playing中の軌道終端到達を確認する。
+    if (state.progress.load(
+        std::memory_order_seq_cst) ==
+        ReplayProgress::Playing &&
+        !state.hasPendingStopRequest(session) &&
+        !state.hasFaultNotification())
+    {
+        // 軌道参照と再生管理情報を確認する。
+        if (status.trajectory == nullptr ||
+            status.trajectorySession != session ||
+            status.trajectory->size() < 2 ||
+            status.trajectory->size() > MAX_RESAMPLED_SAMPLES ||
+            !status.playbackTimeValid ||
+            !status.playbackSampleValid ||
+            status.playbackSampleIndex >
+            status.trajectory->size() - 2 ||
+            !status.targetValid)
+        {
+            state.tryEnterFault(
+                session,
+                true,
+                ReplayFaultCode::SafetyViolation);
+        }
+        else if (status.playbackElapsedMs >=
+            status.trajectory->back().time_ms)
+        {
+            // 正常終了遷移の直前にも停止・異常を確認する。
+            if (!state.hasPendingStopRequest(session) &&
+                !state.hasFaultNotification())
+            {
+                state.tryEnterStoppingByCompletion(
+                    session, true);
+            }
+        }
+    }
+
     // 異常状態から停止処理へ移行する。
     if (state.progress.load(
         std::memory_order_seq_cst) ==
@@ -13059,13 +13095,13 @@ if (testReplayIntegration)
             return 1;
         }
 
-        // 現在時刻と期待する経過時間。
+        // 軌道終端より前の現在時刻と期待する経過時間。
         const uint64_t times[] = {
-            19025, 19035, 19035, 19045
+            19025, 19035, 19035, 19039
         };
 
         const uint64_t expected[] = {
-            5, 15, 15, 25
+            5, 15, 15, 19
         };
 
         bool correct = true;
@@ -13580,6 +13616,189 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Interpolation abnormal tests: 8 passed, 0 failed\n");
+
+    // 軌道終端到達・超過による正常終了試験。
+    const char* completionTests[] = {
+        "I449 Playback completion at terminal time",
+        "I450 Playback completion beyond terminal time"
+    };
+
+    const uint64_t completionTimes[] = {
+        21040, 21045
+    };
+
+    for (int i = 0; i < 2; ++i)
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // Playingへ遷移し、終端直前まで再生する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 21000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 21010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 21020,
+                nullptr, &device, &data) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 21039,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing ||
+            servo.playbackElapsedMs != 19 ||
+            state.canModifyData())
+        {
+            return 1;
+        }
+
+        // 停止要求を発行せずに軌道終端へ到達させる。
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo, completionTimes[i],
+                nullptr, &device, &data);
+
+        if (!check(completionTests[i],
+            !continued &&
+            !state.hasFaultNotification() &&
+            state.stopSession.load() == 0 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.targetValid &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0 &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        // メイン側が終了通知を確認して凍結を解除する。
+        if (!state.tryReleaseData() ||
+            !state.canModifyData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+
+        // 正常終了したセッションの再開を拒否する。
+        if (state.tryRequestStart(1, true) ||
+            state.tryRequestPlay(1, true) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 21060,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Stopped ||
+            servo.closedSession != 1 ||
+            servo.trajectory != nullptr)
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Playback completion tests: 2 passed, 0 failed\n");
+
+    // 軌道終端到達時の停止要求・異常優先試験。
+    const char* completionPriorityTests[] = {
+        "I455-A Stop priority at terminal time",
+        "I455-B Fault priority at terminal time"
+    };
+
+    for (int i = 0; i < 2; ++i)
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        // Playingへ遷移し、終端直前まで再生する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 22000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 22010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 22020,
+                nullptr, &device, &data) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 22039,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing ||
+            servo.playbackElapsedMs != 19)
+        {
+            return 1;
+        }
+
+        // 試験ごとに停止要求または異常を発生させる。
+        if (i == 0)
+        {
+            if (!state.tryRequestStop(1))
+            {
+                return 1;
+            }
+        }
+        else
+        {
+            device.readSucceeded = false;
+        }
+
+        // 軌道終端と同じ時刻でサーボ処理を実行する。
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo, 22040,
+                nullptr, &device, &data);
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        const bool priorityCorrect =
+            (i == 0)
+            ? (state.stopSession.load() == 1 &&
+                !state.hasFaultNotification())
+            : (state.stopSession.load() == 0 &&
+                state.getFaultNotification(
+                    faultSession, faultCode) &&
+                faultSession == 1 &&
+                faultCode == ReplayFaultCode::DeviceError);
+
+        if (!check(completionPriorityTests[i],
+            !continued &&
+            priorityCorrect &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Completion priority tests: 2 passed, 0 failed\n");
 
     return 0;
 }
