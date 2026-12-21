@@ -10182,6 +10182,98 @@ static bool tryFindPlaybackSampleInterval(
     return false;
 }
 
+// 指定された補間区間から目標位置を計算する。
+// 成功時のみ結果のXYZ座標を更新する。
+static bool tryInterpolatePlaybackPosition(
+    const std::vector<MotionSample>* trajectory,
+    size_t intervalIndex,
+    uint64_t elapsedTimeMs,
+    double(&resultPosition)[3])
+{
+    // 軌道参照の有効性を確認する。
+    if (trajectory == nullptr)
+    {
+        return false;
+    }
+
+    const size_t count = trajectory->size();
+
+    // サンプル数の前提条件を確認する。
+    if (count < 2 || count > MAX_RESAMPLED_SAMPLES)
+    {
+        return false;
+    }
+
+    // 区間終点を安全に参照できることを確認する。
+    if (intervalIndex > count - 2)
+    {
+        return false;
+    }
+
+    const MotionSample& begin =
+        (*trajectory)[intervalIndex];
+
+    const MotionSample& end =
+        (*trajectory)[intervalIndex + 1];
+
+    const uint64_t t0 = begin.time_ms;
+    const uint64_t t1 = end.time_ms;
+
+    // 時刻差と半開区間の成立条件を確認する。
+    if (t1 <= t0 ||
+        elapsedTimeMs < t0 ||
+        elapsedTimeMs >= t1)
+    {
+        return false;
+    }
+
+    // 整数で時刻差を求めてからdouble型に変換する。
+    const double alpha =
+        static_cast<double>(elapsedTimeMs - t0) /
+        static_cast<double>(t1 - t0);
+
+    // 補間係数の妥当性を確認する。
+    if (!std::isfinite(alpha) ||
+        alpha < 0.0 || alpha > 1.0)
+    {
+        return false;
+    }
+
+    // 全軸の計算が成功するまで結果を一時保持する。
+    double candidate[3] = {};
+
+    for (size_t axis = 0; axis < 3; ++axis)
+    {
+        const double p0 = begin.position[axis];
+        const double p1 = end.position[axis];
+
+        // 始点・終点座標の有限性を確認する。
+        if (!std::isfinite(p0) ||
+            !std::isfinite(p1))
+        {
+            return false;
+        }
+
+        // 線形補間によって目標位置を計算する。
+        candidate[axis] =
+            p0 + alpha * (p1 - p0);
+
+        // 補間結果の有限性を確認する。
+        if (!std::isfinite(candidate[axis]))
+        {
+            return false;
+        }
+    }
+
+    // 全軸の検査成功後に結果を確定する。
+    for (size_t axis = 0; axis < 3; ++axis)
+    {
+        resultPosition[axis] = candidate[axis];
+    }
+
+    return true;
+}
+
 // 統合試験専用の模擬デバイス状態。
 struct IntegrationDeviceState
 {
@@ -13198,6 +13290,296 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Interval search tests: 15 passed, 0 failed\n");
+
+    // サンプル数上限付近の区間検索試験。
+    {
+        std::vector<MotionSample> data(
+            MAX_RESAMPLED_SAMPLES + 1);
+
+        size_t resultIndex = 999;
+
+        // 上限を1件超える軌道を拒否する。
+        if (!check("I452-C Excessive sample count",
+            !tryFindPlaybackSampleInterval(
+                &data, 0, 0, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        // 上限ちょうどの軌道に変更する。
+        data.resize(MAX_RESAMPLED_SAMPLES);
+
+        for (size_t i = 0; i < data.size(); ++i)
+        {
+            data[i].time_ms =
+                static_cast<uint64_t>(i) * 10;
+        }
+
+        // 軌道中央付近の区間を検索する。
+        if (!check("I447-D Maximum sample count",
+            tryFindPlaybackSampleInterval(
+                &data, 0, 5000005, resultIndex) &&
+            resultIndex == 500000))
+        {
+            return 1;
+        }
+
+        // 軌道の最終補間区間を検索する。
+        if (!check("I447-E Maximum trajectory last interval",
+            tryFindPlaybackSampleInterval(
+                &data, 0,
+                data.back().time_ms - 1,
+                resultIndex) &&
+            resultIndex == data.size() - 2))
+        {
+            return 1;
+        }
+
+        // 最終サンプル時刻では検索に失敗する。
+        resultIndex = 999;
+
+        if (!check("I447-F Maximum trajectory terminal time",
+            !tryFindPlaybackSampleInterval(
+                &data, 0,
+                data.back().time_ms,
+                resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Interval boundary tests: 4 passed, 0 failed\n");
+
+    // 探索途中の異常区間と添字境界の試験。
+    {
+        std::vector<MotionSample> data(12);
+
+        for (size_t i = 0; i < data.size(); ++i)
+        {
+            data[i].time_ms = i * 10;
+        }
+
+        size_t resultIndex = 999;
+
+        // 順方向探索の最初の区間で時刻差を0にする。
+        data[2].time_ms = data[1].time_ms;
+
+        if (!check("I451-F Invalid forward interval",
+            !tryFindPlaybackSampleInterval(
+                &data, 0, 95, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        // 正常な時刻に戻す。
+        data[2].time_ms = 20;
+
+        // 二分探索の最初の区間で時刻差を0にする。
+        data[9].time_ms = data[8].time_ms;
+
+        if (!check("I451-G Zero duration binary interval",
+            !tryFindPlaybackSampleInterval(
+                &data, 0, 95, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        // 二分探索の最初の区間で時刻を逆転させる。
+        data[9].time_ms = 79;
+
+        if (!check("I451-H Reversed binary interval",
+            !tryFindPlaybackSampleInterval(
+                &data, 0, 95, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        // 正常な時刻に戻す。
+        data[9].time_ms = 90;
+
+        // 最大の添字を与えて範囲外参照を防止する。
+        if (!check("I451-I Maximum invalid index",
+            !tryFindPlaybackSampleInterval(
+                &data,
+                (std::numeric_limits<size_t>::max)(),
+                25, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        // サンプル数0での減算・参照を防止する。
+        std::vector<MotionSample> emptyData;
+
+        if (!check("I452-D Empty trajectory",
+            !tryFindPlaybackSampleInterval(
+                &emptyData, 0, 0, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Invalid interval tests: 5 passed, 0 failed\n");
+
+    // XYZ線形補間の正常系試験。
+    {
+        std::vector<MotionSample> data(2);
+
+        data[0].time_ms = 10;
+        data[1].time_ms = 30;
+
+        data[0].position[0] = 10.0;
+        data[0].position[1] = -20.0;
+        data[0].position[2] = 30.0;
+
+        data[1].position[0] = 30.0;
+        data[1].position[1] = 20.0;
+        data[1].position[2] = 10.0;
+
+        struct InterpolationTest
+        {
+            const char* name;
+            uint64_t elapsedTimeMs;
+            double expected[3];
+        };
+
+        const InterpolationTest tests[] =
+        {
+            {"I445-D Interpolation at interval start",
+                10, {10.0, -20.0, 30.0}},
+
+            {"I444-A Quarter interpolation",
+                15, {15.0, -10.0, 25.0}},
+
+            {"I444-B Midpoint interpolation",
+                20, {20.0, 0.0, 20.0}},
+
+            {"I444-C Three-quarter interpolation",
+                25, {25.0, 10.0, 15.0}}
+        };
+
+        for (const auto& test : tests)
+        {
+            double result[3] = { 999.0, 999.0, 999.0 };
+
+            if (!check(test.name,
+                tryInterpolatePlaybackPosition(
+                    &data, 0,
+                    test.elapsedTimeMs, result) &&
+                result[0] == test.expected[0] &&
+                result[1] == test.expected[1] &&
+                result[2] == test.expected[2]))
+            {
+                return 1;
+            }
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Interpolation normal tests: 4 passed, 0 failed\n");
+
+    // XYZ線形補間の異常系試験。
+    {
+        std::vector<MotionSample> data(2);
+
+        data[0].time_ms = 10;
+        data[1].time_ms = 30;
+
+        // 検索失敗と全軸の出力維持を共通処理で確認する。
+        const auto rejected =
+            [](const std::vector<MotionSample>* trajectory,
+                size_t index, uint64_t elapsed)
+            {
+                double result[3] = { 999.0, 888.0, 777.0 };
+
+                return
+                    !tryInterpolatePlaybackPosition(
+                        trajectory, index, elapsed, result) &&
+                    result[0] == 999.0 &&
+                    result[1] == 888.0 &&
+                    result[2] == 777.0;
+            };
+
+        if (!check("I452-E Null interpolation trajectory",
+            rejected(nullptr, 0, 20)))
+        {
+            return 1;
+        }
+
+        if (!check("I451-J Invalid interpolation index",
+            rejected(&data, 1, 20)))
+        {
+            return 1;
+        }
+
+        if (!check("I451-K Before interpolation interval",
+            rejected(&data, 0, 9)))
+        {
+            return 1;
+        }
+
+        if (!check("I451-L At interpolation interval end",
+            rejected(&data, 0, 30)))
+        {
+            return 1;
+        }
+
+        // 時刻差0を拒否する。
+        data[1].time_ms = 10;
+
+        if (!check("I451-M Zero interpolation duration",
+            rejected(&data, 0, 10)))
+        {
+            return 1;
+        }
+
+        data[1].time_ms = 30;
+
+        // 最後の軸で異常が発生しても全軸の出力を維持する。
+        data[0].position[2] =
+            std::numeric_limits<double>::quiet_NaN();
+
+        if (!check("I453-A NaN start position",
+            rejected(&data, 0, 20)))
+        {
+            return 1;
+        }
+
+        data[0].position[2] = 0.0;
+
+        data[1].position[2] =
+            std::numeric_limits<double>::infinity();
+
+        if (!check("I453-B Infinite end position",
+            rejected(&data, 0, 20)))
+        {
+            return 1;
+        }
+
+        // 有限な入力でも補間計算中にオーバーフローし得る。
+        const double maxValue =
+            (std::numeric_limits<double>::max)();
+
+        data[0].position[2] = -maxValue;
+        data[1].position[2] = maxValue;
+
+        if (!check("I453-C Nonfinite interpolation result",
+            rejected(&data, 0, 20)))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Interpolation abnormal tests: 8 passed, 0 failed\n");
 
     return 0;
 }
