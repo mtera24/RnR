@@ -10046,6 +10046,142 @@ struct IntegrationServoStatus
     }
 };
 
+// 再生経過時間に対応する補間区間を検索する。
+// 成功時のみ結果の区間番号を更新する。
+static bool tryFindPlaybackSampleInterval(
+    const std::vector<MotionSample>* trajectory,
+    size_t currentIndex,
+    uint64_t elapsedTimeMs,
+    size_t& resultIndex)
+{
+    // 軌道参照の有効性を確認する。
+    if (trajectory == nullptr)
+    {
+        return false;
+    }
+
+    const size_t count = trajectory->size();
+
+    // サンプル数の前提条件を確認する。
+    if (count < 2 || count > MAX_RESAMPLED_SAMPLES)
+    {
+        return false;
+    }
+
+    // 区間終点を安全に参照できることを確認する。
+    if (currentIndex > count - 2)
+    {
+        return false;
+    }
+
+    const uint64_t t0 =
+        (*trajectory)[currentIndex].time_ms;
+
+    const uint64_t t1 =
+        (*trajectory)[currentIndex + 1].time_ms;
+
+    // 不正な時刻順序・逆方向移動・終端到達を拒否する。
+    if (t1 <= t0 ||
+        elapsedTimeMs < t0 ||
+        elapsedTimeMs >= trajectory->back().time_ms)
+    {
+        return false;
+    }
+
+    // 現在の半開区間に含まれる場合はそのまま採用する。
+    if (elapsedTimeMs < t1)
+    {
+        resultIndex = currentIndex;
+        return true;
+    }
+
+    // 現在区間から最大4区間先まで順方向に探索する。
+    constexpr size_t MAX_FORWARD_STEPS = 4;
+    size_t index = currentIndex;
+
+    for (size_t step = 0; step < MAX_FORWARD_STEPS; ++step)
+    {
+        // 最終区間を越えて移動しない。
+        if (index >= count - 2)
+        {
+            return false;
+        }
+
+        ++index;
+
+        const uint64_t begin =
+            (*trajectory)[index].time_ms;
+
+        const uint64_t end =
+            (*trajectory)[index + 1].time_ms;
+
+        // 不正な区間を拒否する。
+        if (end <= begin || elapsedTimeMs < begin)
+        {
+            return false;
+        }
+
+        // 半開区間に含まれる場合は検索成功。
+        if (elapsedTimeMs < end)
+        {
+            resultIndex = index;
+            return true;
+        }
+    }
+
+    // 未探索の区間が存在することを確認する。
+    if (index >= count - 2)
+    {
+        return false;
+    }
+
+    // 未探索範囲を半開区間として管理する。
+    size_t low = index + 1;
+    size_t high = count - 1;
+
+    constexpr size_t MAX_BINARY_STEPS = 20;
+
+    for (size_t step = 0;
+        step < MAX_BINARY_STEPS && low < high;
+        ++step)
+    {
+        // 加算によるオーバーフローを避ける。
+        const size_t mid = low + (high - low) / 2;
+
+        const uint64_t begin =
+            (*trajectory)[mid].time_ms;
+
+        const uint64_t end =
+            (*trajectory)[mid + 1].time_ms;
+
+        // 不正な区間を拒否する。
+        if (end <= begin)
+        {
+            return false;
+        }
+
+        if (elapsedTimeMs < begin)
+        {
+            // 探索範囲の後半を除外する。
+            high = mid;
+        }
+        else if (elapsedTimeMs >= end)
+        {
+            // 探索範囲の前半を除外する。
+            low = mid + 1;
+        }
+        else
+        {
+            // 対応する補間区間を確定する。
+            resultIndex = mid;
+            return true;
+        }
+    }
+
+    // 探索範囲消滅または探索上限到達。
+    return false;
+}
+
 // 統合試験専用の模擬デバイス状態。
 struct IntegrationDeviceState
 {
@@ -12972,6 +13108,96 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Elapsed time fault tests: 3 passed, 0 failed\n");
+
+    // 補間区間検索の独立試験。
+    {
+        std::vector<MotionSample> data(12);
+
+        // 0msから110msまで10ms間隔の軌道を作成する。
+        for (size_t i = 0; i < data.size(); ++i)
+        {
+            data[i].time_ms = i * 10;
+        }
+
+        struct IntervalTest
+        {
+            const char* name;
+            size_t currentIndex;
+            uint64_t elapsedTimeMs;
+            bool expectedSuccess;
+            size_t expectedIndex;
+        };
+
+        const IntervalTest tests[] =
+        {
+            {"I445-A Current interval", 2, 25, true, 2},
+            {"I445-B Exact interval start", 2, 20, true, 2},
+            {"I445-C Exact next sample", 2, 30, true, 3},
+            {"I446-A Forward search", 1, 35, true, 3},
+            {"I446-B Fourth forward step", 1, 50, true, 5},
+            {"I447-A Binary search boundary", 1, 60, true, 6},
+            {"I447-B Binary search distant interval", 0, 95, true, 9},
+            {"I447-C Last interval", 0, 109, true, 10},
+            {"I451-A Invalid current index", 11, 25, false, 999},
+            {"I451-B Backward time", 2, 19, false, 999},
+            {"I451-C Terminal time", 0, 110, false, 999},
+            {"I451-D Beyond terminal time", 0, 120, false, 999}
+        };
+
+        for (const auto& test : tests)
+        {
+            // 失敗時に結果が変更されないことも確認する。
+            size_t resultIndex = 999;
+
+            const bool succeeded =
+                tryFindPlaybackSampleInterval(
+                    &data,
+                    test.currentIndex,
+                    test.elapsedTimeMs,
+                    resultIndex);
+
+            if (!check(test.name,
+                succeeded == test.expectedSuccess &&
+                resultIndex == test.expectedIndex))
+            {
+                return 1;
+            }
+        }
+
+        size_t resultIndex = 999;
+
+        if (!check("I452-A Null trajectory",
+            !tryFindPlaybackSampleInterval(
+                nullptr, 0, 0, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        std::vector<MotionSample> shortData(1);
+
+        if (!check("I452-B Insufficient samples",
+            !tryFindPlaybackSampleInterval(
+                &shortData, 0, 0, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+
+        // 現在区間の時刻差を意図的に0にする。
+        data[3].time_ms = data[2].time_ms;
+
+        if (!check("I451-E Invalid interval duration",
+            !tryFindPlaybackSampleInterval(
+                &data, 2, 20, resultIndex) &&
+            resultIndex == 999))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Interval search tests: 15 passed, 0 failed\n");
 
     return 0;
 }
