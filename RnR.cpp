@@ -10512,6 +10512,53 @@ static bool updateIntegrationServoControl(
                     session, true);
             }
         }
+        else
+        {
+            // 区間番号と目標位置の計算結果を一時保持する。
+            size_t candidateIndex = 0;
+            double candidatePosition[3] = {};
+
+            // 区間検索成功時のみ線形補間を実行する。
+            if (!tryFindPlaybackSampleInterval(
+                status.trajectory,
+                status.playbackSampleIndex,
+                status.playbackElapsedMs,
+                candidateIndex) ||
+                !tryInterpolatePlaybackPosition(
+                    status.trajectory,
+                    candidateIndex,
+                    status.playbackElapsedMs,
+                    candidatePosition))
+            {
+                // 計算失敗時は結果を採用せず異常停止する。
+                if (!state.hasPendingStopRequest(session) &&
+                    !state.hasFaultNotification())
+                {
+                    state.tryEnterFault(
+                        session,
+                        true,
+                        ReplayFaultCode::SafetyViolation);
+                }
+            }
+            else if (state.progress.load(
+                std::memory_order_seq_cst) ==
+                ReplayProgress::Playing &&
+                state.publishedSession.load(
+                    std::memory_order_seq_cst) == session &&
+                status.trajectorySession == session &&
+                !state.hasPendingStopRequest(session) &&
+                !state.hasFaultNotification())
+            {
+                // 計算成功後、安全条件を再確認して結果を確定する。
+                status.playbackSampleIndex = candidateIndex;
+
+                for (size_t axis = 0; axis < 3; ++axis)
+                {
+                    status.targetPosition[axis] =
+                        candidatePosition[axis];
+                }
+            }
+        }
     }
 
     // 異常状態から停止処理へ移行する。
@@ -12678,9 +12725,6 @@ if (testReplayIntegration)
             return 1;
         }
 
-        // 区間移動後の状態を模擬する。
-        servo.playbackSampleIndex = 1;
-
         // 次の反復で開始時刻を再設定しない。
         if (!check("I440 Playback start time retained",
             updateIntegrationServoControl(
@@ -12693,8 +12737,8 @@ if (testReplayIntegration)
             return 1;
         }
 
-        // Playing継続中は区間番号を再初期化しない。
-        if (!check("I443-D Sample index retained",
+        // 経過時間10msに対応する区間への移動を確認する。
+        if (!check("I443-D Sample index advanced",
             servo.playbackSampleValid &&
             servo.playbackSampleIndex == 1))
         {
@@ -13799,6 +13843,230 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Completion priority tests: 2 passed, 0 failed\n");
+
+    // Playing中の区間検索・目標位置計算の正常系試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data(12);
+
+        // XYZ座標が変化する専用模擬軌道を生成する。
+        for (size_t i = 0; i < data.size(); ++i)
+        {
+            data[i].time_ms = i * 10;
+            data[i].position[0] =
+                static_cast<double>(i) * 0.5;
+            data[i].position[1] =
+                static_cast<double>(i) * 0.25;
+            data[i].position[2] =
+                static_cast<double>(i) * -0.25;
+        }
+
+        // 模擬軌道を公開してPlayingへ遷移する。
+        if (!state.tryPublishData(true) ||
+            !watchdog.tryStartMonitoring(23000) ||
+            !watchdog.updateMainHeartbeat(23000) ||
+            !state.tryRequestStart(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 23010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 23020,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing)
+        {
+            return 1;
+        }
+
+        // 時刻・期待区間番号・期待XYZ座標を定義する。
+        struct TargetPositionTest
+        {
+            const char* name;
+            uint64_t elapsed;
+            size_t index;
+            double position[3];
+        };
+
+        const TargetPositionTest tests[] = {
+            {"I444-D Integrated XYZ interpolation",
+                5, 0, {0.25, 0.125, -0.125}},
+            {"I445-E Integrated next interval",
+                10, 1, {0.5, 0.25, -0.25}},
+            {"I447-G Integrated distant interval",
+                75, 7, {3.75, 1.875, -1.875}},
+            {"I448 Integrated same elapsed time",
+                75, 7, {3.75, 1.875, -1.875}}
+        };
+
+        // 各時刻における区間番号とXYZ目標位置を確認する。
+        for (const auto& test : tests)
+        {
+            const uint64_t now = 23020 + test.elapsed;
+
+            if (!watchdog.updateMainHeartbeat(now) ||
+                !check(test.name,
+                    updateIntegrationServoControl(
+                        state, watchdog, servo, now,
+                        nullptr, &device, &data) &&
+                    state.progress.load() ==
+                    ReplayProgress::Playing &&
+                    !state.hasFaultNotification() &&
+                    servo.playbackSampleValid &&
+                    servo.playbackSampleIndex == test.index &&
+                    servo.targetValid &&
+                    servo.targetPosition[0] == test.position[0] &&
+                    servo.targetPosition[1] == test.position[1] &&
+                    servo.targetPosition[2] == test.position[2]))
+            {
+                return 1;
+            }
+        }
+
+        // 通常の停止処理によって軌道参照を終了する。
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, 23100,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Stopped ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Integrated target position tests: 4 passed, 0 failed\n");
+
+    // 目標位置計算の異常系・停止優先試験。
+    const char* targetFailureTests[] = {
+        "I451-N Integrated interval search failure",
+        "I453-D Integrated interpolation failure",
+        "I455-C Stop priority during target update",
+        "I455-D Fault priority during target update"
+    };
+
+    for (int i = 0; i < 4; ++i)
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data(4);
+
+        // 専用模擬軌道を生成する。
+        for (size_t j = 0; j < data.size(); ++j)
+        {
+            data[j].time_ms = j * 10;
+            data[j].position[0] =
+                static_cast<double>(j) * 0.5;
+        }
+
+        // 公開前に試験用の異常データを設定する。
+        if (i == 0)
+        {
+            // 第2区間の時間幅を0にする。
+            data[2].time_ms = data[1].time_ms;
+        }
+        else if (i == 1)
+        {
+            // 第2区間の終点Z座標を非有限値にする。
+            data[2].position[2] =
+                std::numeric_limits<double>::infinity();
+        }
+
+        // 第1区間までは正常に再生する。
+        if (!state.tryPublishData(true) ||
+            !watchdog.tryStartMonitoring(24000) ||
+            !watchdog.updateMainHeartbeat(24000) ||
+            !state.tryRequestStart(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 24010,
+                nullptr, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 24020,
+                nullptr, &device, &data) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 24025,
+                nullptr, &device, &data) ||
+            state.progress.load() != ReplayProgress::Playing ||
+            !servo.targetValid ||
+            servo.playbackSampleIndex != 0 ||
+            servo.targetPosition[0] != 0.25)
+        {
+            return 1;
+        }
+
+        // 停止要求またはデバイス異常を発生させる。
+        if (i == 2)
+        {
+            if (!state.tryRequestStop(1))
+            {
+                return 1;
+            }
+        }
+        else if (i == 3)
+        {
+            device.readSucceeded = false;
+        }
+
+        // 第2区間への移動を試みる。
+        const bool continued =
+            updateIntegrationServoControl(
+                state, watchdog, servo, 24035,
+                nullptr, &device, &data);
+
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        const bool faultCorrect =
+            (i == 2)
+            ? (!state.hasFaultNotification() &&
+                state.stopSession.load() == 1)
+            : (state.getFaultNotification(
+                faultSession, faultCode) &&
+                faultSession == 1 &&
+                faultCode ==
+                ((i == 3)
+                    ? ReplayFaultCode::DeviceError
+                    : ReplayFaultCode::SafetyViolation));
+
+        // 停止完了と不正な目標位置更新の拒否を確認する。
+        if (!check(targetFailureTests[i],
+            !continued &&
+            faultCorrect &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.targetValid &&
+            servo.targetPosition[0] == 0.25 &&
+            servo.targetPosition[1] == 0.0 &&
+            servo.targetPosition[2] == 0.0 &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0 &&
+            !servo.playbackTimeValid &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            !state.canModifyData()))
+        {
+            return 1;
+        }
+
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I4 Integrated target failure tests: 4 passed, 0 failed\n");
 
     return 0;
 }
