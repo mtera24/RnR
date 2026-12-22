@@ -9745,7 +9745,8 @@ static bool releaseDeviceResources(HHD hHD)
 // メインスレッド専用。通常Replayのデータと許可フラグは変更しない。
 static bool prepareIntegrationTestData(
     const ReplayStateManagement& state,
-    std::vector<MotionSample>& data)
+    std::vector<MotionSample>& data,
+    size_t sampleCount = 3)
 {
     // 公開中および隔離中のデータ変更を禁止する。
     if (!state.canModifyData())
@@ -9753,8 +9754,14 @@ static bool prepareIntegrationTestData(
         return false;
     }
 
+    // 固定試験軌道のサンプル数を確認する。
+    if (sampleCount < 3 || sampleCount > 100)
+    {
+        return false;
+    }
+
     // 固定試験データを一時領域に生成する。
-    std::vector<MotionSample> candidate(3);
+    std::vector<MotionSample> candidate(sampleCount);
 
     for (size_t i = 0; i < candidate.size(); ++i)
     {
@@ -9802,10 +9809,11 @@ static bool startIntegrationMainControl(
     ReplayStateManagement& state,
     ReplayWatchdog& watchdog,
     std::vector<MotionSample>& data,
-    uint64_t now)
+    uint64_t now,
+    size_t sampleCount = 3)
 {
-    // 固定試験データを生成・検査する。
-    if (!prepareIntegrationTestData(state, data))
+    // 指定されたサンプル数の固定試験データを生成・検査する。
+    if (!prepareIntegrationTestData(state, data, sampleCount))
     {
         return false;
     }
@@ -14379,6 +14387,159 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I5 Concurrent normal tests: 1 passed, 0 failed\n");
+
+    // I502：再生中の停止要求試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus mainStatus;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const uint64_t startedAt = GetTickCount64();
+
+        // 停止要求を発行する時間を確保するため、
+        // 100サンプルの固定試験軌道を使用する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, startedAt, 100))
+        {
+            fprintf(stderr, "I502 Startup failed\n");
+            return 1;
+        }
+
+        const uint64_t terminalTime = data.back().time_ms;
+
+        const bool testDataValid =
+            data.size() == 100 &&
+            terminalTime == 990;
+
+        std::atomic<bool> abortWorker{ false };
+
+        // サーボ側で記録し、join後に確認する。
+        bool stopObservedDuringPlaying = false;
+        bool stoppedBeforeTerminal = false;
+        bool servoFinished = false;
+
+        std::thread worker([&]()
+            {
+                while (!abortWorker.load())
+                {
+                    const uint64_t now = GetTickCount64();
+
+                    // 制御処理前の再生状態を記録する。
+                    const bool wasPlaying =
+                        state.progress.load() ==
+                        ReplayProgress::Playing;
+
+                    const bool wasBeforeTerminal =
+                        servo.playbackTimeValid &&
+                        now >= servo.playbackStartedAt &&
+                        now - servo.playbackStartedAt <
+                        terminalTime;
+
+                    const bool continued =
+                        updateIntegrationServoControl(
+                            state, watchdog, servo, now,
+                            &sharing, &device, &data);
+
+                    if (!continued)
+                    {
+                        // 制御処理中に発行された停止要求も
+                        // 観測できるようにする。
+                        stopObservedDuringPlaying =
+                            wasPlaying &&
+                            state.stopSession.load() == 1;
+
+                        stoppedBeforeTerminal =
+                            wasPlaying && wasBeforeTerminal;
+
+                        servoFinished = true;
+                        break;
+                    }
+
+                    Sleep(1);
+                }
+            });
+
+        bool playingObserved = false;
+
+        // Playingへの遷移後に停止要求を発行する。
+        while (!state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000)
+        {
+            if (state.progress.load() ==
+                ReplayProgress::Playing)
+            {
+                playingObserved = true;
+            }
+
+            updateIntegrationMainControl(
+                state, watchdog, sharing, mainStatus,
+                data, GetTickCount64(),
+                true, playingObserved);
+
+            Sleep(1);
+        }
+
+        const bool releasedInTime = state.canModifyData();
+
+        // 試験失敗時の終了処理。
+        if (!releasedInTime)
+        {
+            state.tryRequestStop(1);
+            abortWorker.store(true);
+        }
+
+        worker.join();
+
+        // 並行試験の失敗原因を調べるため、
+        // 各主要判定条件を出力する。
+        fprintf(stderr,
+            "I502 diagnostics: "
+            "data=%d playing=%d requested=%d "
+            "observed=%d beforeTerminal=%d "
+            "finished=%d released=%d fault=%d "
+            "timeout=%d progress=%d\n",
+            static_cast<int>(testDataValid),
+            static_cast<int>(playingObserved),
+            static_cast<int>(mainStatus.stopRequested),
+            static_cast<int>(stopObservedDuringPlaying),
+            static_cast<int>(stoppedBeforeTerminal),
+            static_cast<int>(servoFinished),
+            static_cast<int>(releasedInTime),
+            static_cast<int>(state.hasFaultNotification()),
+            static_cast<int>(mainStatus.servoTimedOut),
+            static_cast<int>(state.progress.load()));
+
+        // 正常終了ではなく停止要求によって
+        // 再生が終了したことを確認する。
+        if (!check("I502 Concurrent stop during playback",
+            testDataValid &&
+            playingObserved &&
+            mainStatus.stopRequested &&
+            stopObservedDuringPlaying &&
+            stoppedBeforeTerminal &&
+            servoFinished &&
+            releasedInTime &&
+            !state.hasFaultNotification() &&
+            !mainStatus.servoTimedOut &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I5 Concurrent stop tests: 1 passed, 0 failed\n");
 
     return 0;
 }
