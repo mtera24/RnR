@@ -10604,10 +10604,12 @@ static bool updateIntegrationServoControl(
         return false;
     }
 
-    // Guiding中の運動状態を非待機で共有する。
-    if (state.progress.load(
-        std::memory_order_seq_cst) ==
-        ReplayProgress::Guiding &&
+    // Guiding中・Playing中の運動状態を非待機で共有する。
+    const ReplayProgress sharingProgress =
+        state.progress.load(std::memory_order_seq_cst);
+
+    if ((sharingProgress == ReplayProgress::Guiding ||
+        sharingProgress == ReplayProgress::Playing) &&
         !state.hasPendingStopRequest(session) &&
         sharing != nullptr &&
         device != nullptr &&
@@ -10626,6 +10628,13 @@ static bool updateIntegrationServoControl(
 
         // 目標位置の有効性も共有する。
         motion.targetValid = status.targetValid;
+
+        // Playing中の再生経過時間と補間区間番号を共有する。
+        if (sharingProgress == ReplayProgress::Playing)
+        {
+            motion.elapsedTimeMs = status.playbackElapsedMs;
+            motion.sampleIndex = status.playbackSampleIndex;
+        }
 
         // ロック取得失敗はデバイス異常としない。
         sharing->tryWrite(motion);
@@ -14067,6 +14076,193 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I4 Integrated target failure tests: 4 passed, 0 failed\n");
+
+    // Playing中の運動状態共有試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        ReplayMotionSharing sharing;
+        ReplayMotionSnapshot motion{};
+        std::vector<MotionSample> data;
+
+        // 既存の固定試験データを使用してPlayingへ遷移する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, 25000) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 25010,
+                &sharing, &device, &data) ||
+            !state.tryRequestPlay(1, true) ||
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 25020,
+                &sharing, &device, &data))
+        {
+            return 1;
+        }
+
+        // 現在位置と目標位置が異なる状態を設定する。
+        device.position[0] = 1.0;
+        device.position[1] = 2.0;
+        device.position[2] = 3.0;
+
+        // 再生経過時間12msにおける共有情報を確認する。
+        if (!check("I454-A Playing motion sharing",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 25032,
+                &sharing, &device, &data) &&
+            state.progress.load() == ReplayProgress::Playing &&
+            sharing.tryRead(motion) &&
+            motion.valid &&
+            motion.targetValid &&
+            motion.currentPosition[0] == 1.0 &&
+            motion.currentPosition[1] == 2.0 &&
+            motion.currentPosition[2] == 3.0 &&
+            motion.targetPosition[0] == servo.targetPosition[0] &&
+            motion.targetPosition[1] == servo.targetPosition[1] &&
+            motion.targetPosition[2] == servo.targetPosition[2] &&
+            std::abs(motion.targetPosition[0] - 0.6) < 1e-9 &&
+            motion.elapsedTimeMs == 12 &&
+            motion.sampleIndex == 1 &&
+            motion.updateSequence == 3))
+        {
+            return 1;
+        }
+
+        // ロック競合前の共有状態を保存する。
+        const uint64_t previousUpdateTime = motion.updatedAt;
+        const double previousTarget = motion.targetPosition[0];
+
+        bool continued = false;
+
+        // 既存試験と同じ方法で共有ロック競合を模擬する。
+        AcquireSRWLockExclusive(&sharing.lock);
+
+        std::thread worker([&]()
+            {
+                continued = updateIntegrationServoControl(
+                    state, watchdog, servo, 25035,
+                    &sharing, &device, &data);
+            });
+
+        worker.join();
+
+        ReleaseSRWLockExclusive(&sharing.lock);
+
+        // 共有失敗時も内部目標位置の計算は継続する。
+        if (!check("I454-B Playing target during contention",
+            continued &&
+            !state.hasFaultNotification() &&
+            state.progress.load() == ReplayProgress::Playing &&
+            servo.targetValid &&
+            servo.playbackElapsedMs == 15 &&
+            servo.playbackSampleIndex == 1 &&
+            servo.targetPosition[0] == 0.75 &&
+            sharing.tryRead(motion) &&
+            motion.updateSequence == 3 &&
+            motion.updatedAt == previousUpdateTime &&
+            motion.elapsedTimeMs == 12 &&
+            motion.targetPosition[0] == previousTarget))
+        {
+            return 1;
+        }
+
+        // ロック競合解消後の共有更新を確認する。
+        if (!check("I454-C Playing motion sharing recovery",
+            updateIntegrationServoControl(
+                state, watchdog, servo, 25037,
+                &sharing, &device, &data) &&
+            sharing.tryRead(motion) &&
+            motion.valid &&
+            motion.targetValid &&
+            motion.updateSequence == 4 &&
+            motion.elapsedTimeMs == 17 &&
+            motion.sampleIndex == 1 &&
+            std::abs(motion.targetPosition[0] - 0.85) < 1e-9 &&
+            motion.targetPosition[0] == servo.targetPosition[0]))
+        {
+            return 1;
+        }
+
+        // 停止直前の目標位置と共有状態を保存する。
+        const ReplayMotionSnapshot lastMotion = motion;
+
+        // 停止時の各管理情報の無効化を確認する。
+        if (!check("I456-A Playback state invalidated on stop",
+            state.tryRequestStop(1) &&
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 25038,
+                &sharing, &device, &data) &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            state.releasedSession.load() == 1 &&
+            sharing.tryRead(motion) &&
+            motion.updateSequence == lastMotion.updateSequence &&
+            motion.updatedAt == lastMotion.updatedAt &&
+            servo.targetPosition[0] == lastMotion.targetPosition[0] &&
+            servo.targetPosition[1] == lastMotion.targetPosition[1] &&
+            servo.targetPosition[2] == lastMotion.targetPosition[2]))
+        {
+            return 1;
+        }
+
+        // 参照終了確認後に軌道データを解放する。
+        if (!state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        data.clear();
+        watchdog.stopMonitoring();
+
+        // デバイス位置を変更して停止後の処理を再度呼び出す。
+        device.position[0] = 10.0;
+        device.position[1] = 20.0;
+        device.position[2] = 30.0;
+
+        if (!check("I456-B No playback update after stop",
+            !updateIntegrationServoControl(
+                state, watchdog, servo, 25050,
+                &sharing, &device, &data) &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            servo.playbackStartedAt == 0 &&
+            servo.playbackLastAt == 0 &&
+            servo.playbackElapsedMs == 0 &&
+            !servo.playbackSampleValid &&
+            servo.playbackSampleIndex == 0 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            servo.targetPosition[0] == lastMotion.targetPosition[0] &&
+            servo.targetPosition[1] == lastMotion.targetPosition[1] &&
+            servo.targetPosition[2] == lastMotion.targetPosition[2] &&
+            sharing.tryRead(motion) &&
+            motion.updateSequence == lastMotion.updateSequence &&
+            motion.updatedAt == lastMotion.updatedAt &&
+            motion.elapsedTimeMs == lastMotion.elapsedTimeMs &&
+            motion.sampleIndex == lastMotion.sampleIndex &&
+            motion.targetValid == lastMotion.targetValid &&
+            motion.targetPosition[0] == lastMotion.targetPosition[0] &&
+            motion.targetPosition[1] == lastMotion.targetPosition[1] &&
+            motion.targetPosition[2] == lastMotion.targetPosition[2]))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I4 Playing motion sharing and closed session tests: 5 passed, 0 failed\n");
 
     return 0;
 }
