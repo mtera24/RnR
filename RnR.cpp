@@ -14264,6 +14264,122 @@ if (testReplayIntegration)
     fprintf(stderr,
         "I4 Playing motion sharing and closed session tests: 5 passed, 0 failed\n");
 
+    // I501：メイン・サーボ間の正常系並行制御試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus mainStatus;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const uint64_t startedAt = GetTickCount64();
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, startedAt))
+        {
+            fprintf(stderr, "I501 Startup failed\n");
+            return 1;
+        }
+
+        // 公開中は既存のデータ準備処理による変更を拒否する。
+        const bool modificationRejected =
+            !prepareIntegrationTestData(state, data);
+
+        // 試験用のサーボ終了要求。
+        std::atomic<bool> abortWorker{ false };
+
+        // 以下の結果はサーボスレッドだけが書き込む。
+        // メイン側ではjoin後に読み取る。
+        bool guidingObserved = false;
+        bool playingObserved = false;
+        bool servoFinished = false;
+
+        std::thread worker([&]()
+            {
+                while (!abortWorker.load())
+                {
+                    const bool continued =
+                        updateIntegrationServoControl(
+                            state, watchdog, servo,
+                            GetTickCount64(),
+                            &sharing, &device, &data);
+
+                    const ReplayProgress progress =
+                        state.progress.load();
+
+                    if (progress == ReplayProgress::Guiding)
+                    {
+                        guidingObserved = true;
+                    }
+
+                    if (progress == ReplayProgress::Playing)
+                    {
+                        playingObserved = true;
+                    }
+
+                    if (!continued)
+                    {
+                        servoFinished = true;
+                        break;
+                    }
+
+                    Sleep(1);
+                }
+            });
+
+        // メイン側の監視処理を並行して実行する。
+        // 模擬デバイスは開始位置にあり、再生を許可する。
+        while (!state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000)
+        {
+            updateIntegrationMainControl(
+                state, watchdog, sharing, mainStatus,
+                data, GetTickCount64(),
+                true, false);
+
+            Sleep(1);
+        }
+
+        // 試験期限内に凍結解除できたかを確認する。
+        const bool releasedInTime = state.canModifyData();
+
+        // 失敗時も試験用スレッドを終了させる。
+        if (!releasedInTime)
+        {
+            state.tryRequestStop(1);
+            abortWorker.store(true);
+        }
+
+        worker.join();
+
+        // スレッド終了後にサーボ専用管理情報を確認する。
+        if (!check("I501 Concurrent normal playback",
+            modificationRejected &&
+            guidingObserved &&
+            playingObserved &&
+            servoFinished &&
+            releasedInTime &&
+            !state.hasFaultNotification() &&
+            !mainStatus.servoTimedOut &&
+            !mainStatus.stopRequested &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I5 Concurrent normal tests: 1 passed, 0 failed\n");
+
     return 0;
 }
 
