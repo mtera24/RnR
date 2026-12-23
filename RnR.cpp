@@ -14691,6 +14691,178 @@ if (testReplayIntegration)
     fprintf(stderr,
         "I5 Concurrent device fault tests: 1 passed, 0 failed\n");
 
+    // I504：メイン側更新停止試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus mainStatus;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const uint64_t startedAt = GetTickCount64();
+
+        // 生存監視による停止を確認するため、
+        // 100サンプルの固定試験軌道を使用する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, startedAt, 100))
+        {
+            fprintf(stderr, "I504 Startup failed\n");
+            return 1;
+        }
+
+        const uint64_t terminalTime = data.back().time_ms;
+
+        std::atomic<bool> abortWorker{ false };
+        std::atomic<bool> playingConfirmed{ false };
+
+        // サーボ側で記録し、join後に確認する。
+        bool stoppedBeforeTerminal = false;
+        bool servoFinished = false;
+
+        std::thread worker([&]()
+            {
+                while (!abortWorker.load())
+                {
+                    const uint64_t now = GetTickCount64();
+
+                    const bool wasPlaying =
+                        state.progress.load() ==
+                        ReplayProgress::Playing;
+
+                    const bool wasBeforeTerminal =
+                        servo.playbackTimeValid &&
+                        now >= servo.playbackStartedAt &&
+                        now - servo.playbackStartedAt <
+                        terminalTime;
+
+                    // 有効な再生状態をメイン側に通知する。
+                    if (wasPlaying && wasBeforeTerminal)
+                    {
+                        playingConfirmed.store(true);
+                    }
+
+                    // メイン側の更新停止中も処理を継続する。
+                    const bool continued =
+                        updateIntegrationServoControl(
+                            state, watchdog, servo, now,
+                            &sharing, &device, &data);
+
+                    if (!continued)
+                    {
+                        stoppedBeforeTerminal =
+                            wasPlaying && wasBeforeTerminal;
+
+                        servoFinished = true;
+                        break;
+                    }
+
+                    Sleep(1);
+                }
+            });
+
+        bool mainUpdatesPaused = false;
+        bool releasedWhilePaused = false;
+        bool frozenBeforeRecovery = false;
+
+        // Playing成立後にメイン側制御処理を停止する。
+        while (!state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000)
+        {
+            if (!mainUpdatesPaused &&
+                playingConfirmed.load() &&
+                state.progress.load() ==
+                ReplayProgress::Playing)
+            {
+                mainUpdatesPaused = true;
+            }
+
+            if (mainUpdatesPaused)
+            {
+                // 生存通知を更新せず、参照終了通知だけを監視する。
+                if (state.releasedSession.load() == 1)
+                {
+                    releasedWhilePaused = true;
+
+                    // メイン側の復帰前は凍結が維持される。
+                    frozenBeforeRecovery =
+                        !state.canModifyData();
+
+                    break;
+                }
+            }
+            else
+            {
+                updateIntegrationMainControl(
+                    state, watchdog, sharing, mainStatus,
+                    data, GetTickCount64(),
+                    true, false);
+            }
+
+            Sleep(1);
+        }
+
+        // 参照終了通知後にメイン側制御処理を再開する。
+        if (releasedWhilePaused)
+        {
+            updateIntegrationMainControl(
+                state, watchdog, sharing, mainStatus,
+                data, GetTickCount64(),
+                false, false);
+        }
+
+        const bool releasedInTime =
+            state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000;
+
+        // 試験失敗時の終了処理。
+        if (!releasedInTime)
+        {
+            state.tryRequestStop(1);
+            abortWorker.store(true);
+        }
+
+        worker.join();
+
+        // 終了後も保持されている異常通知を取得する。
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        const bool faultDetected =
+            state.getFaultNotification(
+                faultSession, faultCode);
+
+        // メイン側生存監視異常による停止を確認する。
+        if (!check("I504 Concurrent main heartbeat loss",
+            mainUpdatesPaused &&
+            releasedWhilePaused &&
+            frozenBeforeRecovery &&
+            stoppedBeforeTerminal &&
+            servoFinished &&
+            releasedInTime &&
+            faultDetected &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::MainHeartbeatLost &&
+            !mainStatus.stopRequested &&
+            !mainStatus.servoTimedOut &&
+            state.stopSession.load() == 0 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I5 Concurrent main heartbeat tests: 1 passed, 0 failed\n");
+
     return 0;
 }
 
