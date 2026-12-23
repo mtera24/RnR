@@ -14416,6 +14416,7 @@ if (testReplayIntegration)
             terminalTime == 990;
 
         std::atomic<bool> abortWorker{ false };
+        std::atomic<bool> playingConfirmed{ false };
 
         // サーボ側で記録し、join後に確認する。
         bool stopObservedDuringPlaying = false;
@@ -14438,6 +14439,13 @@ if (testReplayIntegration)
                         now >= servo.playbackStartedAt &&
                         now - servo.playbackStartedAt <
                         terminalTime;
+
+                    // Playing状態と有効な再生時刻を確認した後、
+                    // メイン側に停止要求の発行を許可する。
+                    if (wasPlaying && wasBeforeTerminal)
+                    {
+                        playingConfirmed.store(true);
+                    }
 
                     const bool continued =
                         updateIntegrationServoControl(
@@ -14469,7 +14477,8 @@ if (testReplayIntegration)
         while (!state.canModifyData() &&
             GetTickCount64() - startedAt < 5000)
         {
-            if (state.progress.load() ==
+            if (playingConfirmed.load() &&
+                state.progress.load() ==
                 ReplayProgress::Playing)
             {
                 playingObserved = true;
@@ -14540,6 +14549,147 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I5 Concurrent stop tests: 1 passed, 0 failed\n");
+
+    // I503：再生中のデバイス異常試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus mainStatus;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const uint64_t startedAt = GetTickCount64();
+
+        // I502と同じ長時間固定試験軌道を使用する。
+        if (!startIntegrationMainControl(
+            state, watchdog, data, startedAt, 100))
+        {
+            fprintf(stderr, "I503 Startup failed\n");
+            return 1;
+        }
+
+        const uint64_t terminalTime = data.back().time_ms;
+
+        // 試験専用の終了要求と異常発生指示。
+        std::atomic<bool> abortWorker{ false };
+        std::atomic<bool> injectDeviceError{ false };
+
+        // サーボ側で記録し、join後に確認する。
+        bool errorInjectedDuringPlaying = false;
+        bool stoppedBeforeTerminal = false;
+        bool servoFinished = false;
+
+        std::thread worker([&]()
+            {
+                while (!abortWorker.load())
+                {
+                    const uint64_t now = GetTickCount64();
+
+                    const bool wasPlaying =
+                        state.progress.load() ==
+                        ReplayProgress::Playing;
+
+                    const bool wasBeforeTerminal =
+                        servo.playbackTimeValid &&
+                        now >= servo.playbackStartedAt &&
+                        now - servo.playbackStartedAt <
+                        terminalTime;
+
+                    // 模擬デバイスの状態変更は
+                    // サーボスレッド自身が行う。
+                    if (wasPlaying &&
+                        injectDeviceError.load())
+                    {
+                        device.readSucceeded = false;
+                        errorInjectedDuringPlaying = true;
+                    }
+
+                    const bool continued =
+                        updateIntegrationServoControl(
+                            state, watchdog, servo, now,
+                            &sharing, &device, &data);
+
+                    if (!continued)
+                    {
+                        stoppedBeforeTerminal =
+                            wasPlaying && wasBeforeTerminal;
+
+                        servoFinished = true;
+                        break;
+                    }
+
+                    Sleep(1);
+                }
+            });
+
+        bool playingObserved = false;
+
+        // Playing成立後に異常発生を指示する。
+        while (!state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000)
+        {
+            if (state.progress.load() ==
+                ReplayProgress::Playing)
+            {
+                playingObserved = true;
+                injectDeviceError.store(true);
+            }
+
+            updateIntegrationMainControl(
+                state, watchdog, sharing, mainStatus,
+                data, GetTickCount64(),
+                true, false);
+
+            Sleep(1);
+        }
+
+        const bool releasedInTime = state.canModifyData();
+
+        // 試験失敗時の終了処理。
+        if (!releasedInTime)
+        {
+            state.tryRequestStop(1);
+            abortWorker.store(true);
+        }
+
+        worker.join();
+
+        // 終了後も保持されている異常通知を取得する。
+        uint64_t faultSession = 0;
+        ReplayFaultCode faultCode = ReplayFaultCode::None;
+
+        const bool faultDetected =
+            state.getFaultNotification(
+                faultSession, faultCode);
+
+        // デバイス異常による停止と参照終了を確認する。
+        if (!check("I503 Concurrent device fault during playback",
+            playingObserved &&
+            errorInjectedDuringPlaying &&
+            stoppedBeforeTerminal &&
+            servoFinished &&
+            releasedInTime &&
+            faultDetected &&
+            faultSession == 1 &&
+            faultCode == ReplayFaultCode::DeviceError &&
+            !mainStatus.servoTimedOut &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I5 Concurrent device fault tests: 1 passed, 0 failed\n");
 
     return 0;
 }
