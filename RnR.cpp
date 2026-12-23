@@ -10690,6 +10690,9 @@ int main(int argc, char* argv[])
     // Touchを使用しないReplay制御経路の統合試験モード。
     bool testReplayIntegration = false;
 
+    // 力覚出力を無効にしたReplay実機接続試験モード。
+    bool testReplayDevice = false;
+
     // Touchを使用しない安全制限値の単体試験モード。
     bool testSafetyLimits = false;
 
@@ -10826,6 +10829,12 @@ for (int i = 1; i < argc; ++i) {
         testReplayIntegration = true;
     }
 
+    // 力覚無効状態でのReplay実機接続試験を指定する。
+    else if (strcmp(argv[i], "--test-replay-device") == 0)
+    {
+        testReplayDevice = true;
+    }
+
     // 安全制限値の単体試験を指定する。
     else if (strcmp(argv[i], "--test-replay-safety-limits") == 0)
     {
@@ -10919,6 +10928,43 @@ if (invalidArguments)
     fprintf(stderr, "Invalid command line arguments.\n");
 
     return 1;
+}
+
+// Replay実機接続試験は独立した試験モードとする。
+// 他の動作モードやファイル指定との併用を禁止する。
+// 言語指定・Verbose指定は許可する。
+if (testReplayDevice)
+{
+    if (recordMode ||
+        resampleMode ||
+        autoPlay ||
+        replayFilename != nullptr ||
+        outputFilename != nullptr ||
+        overwrite ||
+        testReplayIntegration ||
+        testCSV ||
+        testResample ||
+        testPrepareReplay ||
+        testSafetyLimits ||
+        testRawTiming ||
+        testResampledTiming ||
+        testAudio ||
+        testGeometry ||
+        testSpeed ||
+        testAcceleration ||
+        testWorkspace ||
+        testWriteCSV ||
+        testWriteCSVUnit ||
+        testSaveResampledCSV ||
+        testInputGuard ||
+        testSaveRecordedCSV)
+    {
+        fprintf(stderr,
+            "--test-replay-device cannot be combined "
+            "with other modes or file options.\n");
+
+        return 1;
+    }
 }
 
 // Replay統合試験は独立したオフライン試験モードとする。
@@ -11312,6 +11358,17 @@ else
 // 通常モードではNVDAによる不要な読み上げを抑える。
 if (VerboseMode) {
     printf("Language: %s\n", Language);
+}
+
+// Replay実機接続試験専用処理。
+// 実機接続処理が完成するまではTouchを初期化せず終了する。
+if (testReplayDevice)
+{
+    fprintf(stderr,
+        "--test-replay-device: device integration "
+        "is not implemented yet.\n");
+
+    return 1;
 }
 
 // Replay統合試験専用処理をTouch初期化前に実行する。
