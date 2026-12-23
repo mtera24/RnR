@@ -14863,6 +14863,218 @@ if (testReplayIntegration)
     fprintf(stderr,
         "I5 Concurrent main heartbeat tests: 1 passed, 0 failed\n");
 
+    // I505：サーボ側更新停止・隔離・復帰試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus mainStatus;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const uint64_t startedAt = GetTickCount64();
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, startedAt, 100))
+        {
+            fprintf(stderr, "I505 Startup failed\n");
+            return 1;
+        }
+
+        // 公開済み軌道の状態を記録する。
+        const auto* originalAddress = data.data();
+        const size_t originalSize = data.size();
+        const uint64_t terminalTime = data.back().time_ms;
+        const double terminalPosition = data.back().position[0];
+
+        std::atomic<bool> abortWorker{ false };
+        std::atomic<bool> playingConfirmed{ false };
+        std::atomic<bool> pauseServo{ false };
+        std::atomic<bool> servoPaused{ false };
+
+        // サーボ側で記録し、join後に確認する。
+        bool stoppedAfterRecovery = false;
+        bool servoFinished = false;
+        bool restartRejected = false;
+
+        std::thread worker([&]()
+            {
+                bool pauseExperienced = false;
+
+                while (!abortWorker.load())
+                {
+                    // スレッドを終了せず、
+                    // サーボ側制御関数の呼び出しだけを停止する。
+                    if (pauseServo.load())
+                    {
+                        pauseExperienced = true;
+                        servoPaused.store(true);
+                        Sleep(1);
+                        continue;
+                    }
+
+                    const uint64_t now = GetTickCount64();
+
+                    const bool wasPlaying =
+                        state.progress.load() ==
+                        ReplayProgress::Playing;
+
+                    const bool wasBeforeTerminal =
+                        servo.playbackTimeValid &&
+                        now >= servo.playbackStartedAt &&
+                        now - servo.playbackStartedAt <
+                        terminalTime;
+
+                    if (wasPlaying && wasBeforeTerminal)
+                    {
+                        playingConfirmed.store(true);
+                    }
+
+                    const bool continued =
+                        updateIntegrationServoControl(
+                            state, watchdog, servo, now,
+                            &sharing, &device, &data);
+
+                    if (!continued)
+                    {
+                        stoppedAfterRecovery =
+                            pauseExperienced &&
+                            state.stopSession.load() == 1;
+
+                        // 終了済みセッションが再開されないことを確認する。
+                        restartRejected =
+                            !updateIntegrationServoControl(
+                                state, watchdog, servo,
+                                GetTickCount64(),
+                                &sharing, &device, &data);
+
+                        servoFinished = true;
+                        break;
+                    }
+
+                    Sleep(1);
+                }
+            });
+
+        bool pauseRequested = false;
+        bool pauseConfirmed = false;
+        bool publishedModificationRejected = false;
+        bool quarantineObserved = false;
+        bool quarantinedModificationRejected = false;
+        bool frozenBeforeRecovery = false;
+        bool dataUnchanged = false;
+
+        // サーボ側の更新停止中もメイン側処理を継続する。
+        while (!state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000)
+        {
+            if (!pauseRequested &&
+                playingConfirmed.load() &&
+                state.progress.load() ==
+                ReplayProgress::Playing)
+            {
+                pauseRequested = true;
+                pauseServo.store(true);
+            }
+
+            // サーボ側が更新停止に入ったことを確認する。
+            if (!pauseConfirmed && servoPaused.load())
+            {
+                pauseConfirmed = true;
+
+                // 公開済み軌道の変更が拒否されることを確認する。
+                publishedModificationRejected =
+                    state.dataLifetime ==
+                    ReplayDataLifetime::Published &&
+                    state.releasedSession.load() == 0 &&
+                    !prepareIntegrationTestData(state, data);
+            }
+
+            updateIntegrationMainControl(
+                state, watchdog, sharing, mainStatus,
+                data, GetTickCount64(),
+                true, false);
+
+            // 停止応答待ち上限到達後の隔離を確認する。
+            if (pauseConfirmed &&
+                !quarantineObserved &&
+                state.dataLifetime ==
+                ReplayDataLifetime::Quarantined)
+            {
+                quarantineObserved = true;
+
+                frozenBeforeRecovery =
+                    !state.canModifyData() &&
+                    state.releasedSession.load() == 0;
+
+                // 隔離中も軌道の変更を拒否する。
+                quarantinedModificationRejected =
+                    !prepareIntegrationTestData(state, data);
+
+                // 軌道データが維持されていることを確認する。
+                dataUnchanged =
+                    data.data() == originalAddress &&
+                    data.size() == originalSize &&
+                    data.back().time_ms == terminalTime &&
+                    data.back().position[0] == terminalPosition;
+
+                // 隔離確認後にサーボ側制御処理を再開する。
+                pauseServo.store(false);
+            }
+
+            Sleep(1);
+        }
+
+        const bool releasedInTime =
+            state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000;
+
+        // 試験失敗時の終了処理。
+        if (!releasedInTime)
+        {
+            state.tryRequestStop(1);
+            abortWorker.store(true);
+            pauseServo.store(false);
+        }
+
+        worker.join();
+
+        // サーボ側更新停止から隔離・復帰までを確認する。
+        if (!check("I505 Concurrent servo heartbeat loss",
+            pauseRequested &&
+            pauseConfirmed &&
+            publishedModificationRejected &&
+            mainStatus.servoTimedOut &&
+            mainStatus.stopRequested &&
+            quarantineObserved &&
+            quarantinedModificationRejected &&
+            frozenBeforeRecovery &&
+            dataUnchanged &&
+            stoppedAfterRecovery &&
+            servoFinished &&
+            restartRejected &&
+            releasedInTime &&
+            !state.hasFaultNotification() &&
+            state.stopSession.load() == 1 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            state.dataLifetime ==
+            ReplayDataLifetime::Unpublished &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I5 Concurrent servo heartbeat tests: 1 passed, 0 failed\n");
+
     return 0;
 }
 
