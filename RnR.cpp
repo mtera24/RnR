@@ -15075,6 +15075,229 @@ if (testReplayIntegration)
     fprintf(stderr,
         "I5 Concurrent servo heartbeat tests: 1 passed, 0 failed\n");
 
+    // I506：共有情報の鮮度低下・回復試験。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus mainStatus;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        const uint64_t startedAt = GetTickCount64();
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, startedAt))
+        {
+            fprintf(stderr, "I506 Startup failed\n");
+            return 1;
+        }
+
+        std::atomic<bool> abortWorker{ false };
+        std::atomic<bool> suppressSharing{ false };
+        std::atomic<bool> sharingSuppressed{ false };
+
+        // サーボ側で記録し、join後に確認する。
+        bool guidingObserved = false;
+        bool playingObserved = false;
+        bool servoFinished = false;
+
+        std::thread worker([&]()
+            {
+                while (!abortWorker.load())
+                {
+                    const bool suppressed =
+                        suppressSharing.load();
+
+                    // 共有更新だけを停止し、
+                    // 生存通知と制御処理は継続する。
+                    const bool continued =
+                        updateIntegrationServoControl(
+                            state, watchdog, servo,
+                            GetTickCount64(),
+                            suppressed ? nullptr : &sharing,
+                            &device, &data);
+
+                    sharingSuppressed.store(suppressed);
+
+                    const auto progress =
+                        state.progress.load();
+
+                    if (progress == ReplayProgress::Guiding)
+                    {
+                        guidingObserved = true;
+                    }
+
+                    if (progress == ReplayProgress::Playing)
+                    {
+                        playingObserved = true;
+                    }
+
+                    if (!continued)
+                    {
+                        servoFinished = true;
+                        break;
+                    }
+
+                    Sleep(1);
+                }
+            });
+
+        bool initialMotionObserved = false;
+        bool suppressionRequested = false;
+        bool suppressionConfirmed = false;
+        bool staleMotionObserved = false;
+        bool stalePermissionRejected = false;
+        bool freshMotionObserved = false;
+        bool freshPermissionAccepted = false;
+
+        ReplayMotionSnapshot frozenMotion{};
+
+        while (!state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000)
+        {
+            const uint64_t now = GetTickCount64();
+
+            // 鮮度低下を確認するまでは再生を許可しない。
+            updateIntegrationMainControl(
+                state, watchdog, sharing, mainStatus,
+                data, now, staleMotionObserved, false);
+
+            // Guiding中の有効な共有情報を確認する。
+            if (!suppressionRequested &&
+                state.progress.load() ==
+                ReplayProgress::Guiding &&
+                mainStatus.motion.valid &&
+                mainStatus.motion.targetValid &&
+                mainStatus.motion.updateSequence != 0)
+            {
+                initialMotionObserved = true;
+                suppressionRequested = true;
+                suppressSharing.store(true);
+            }
+
+            // 共有停止成立後のスナップショットを取得する。
+            if (suppressionRequested &&
+                !suppressionConfirmed &&
+                sharingSuppressed.load())
+            {
+                if (sharing.tryRead(frozenMotion) &&
+                    frozenMotion.valid &&
+                    frozenMotion.targetValid &&
+                    frozenMotion.updateSequence != 0)
+                {
+                    suppressionConfirmed = true;
+                }
+            }
+
+            if (suppressionConfirmed &&
+                !staleMotionObserved &&
+                mainStatus.motion.updateSequence ==
+                frozenMotion.updateSequence &&
+                mainStatus.motion.updatedAt ==
+                frozenMotion.updatedAt &&
+                now >= frozenMotion.updatedAt &&
+                now - frozenMotion.updatedAt > 50)
+            {
+                // 次回のメイン側処理から再生許可操作を行う。
+                staleMotionObserved = true;
+
+                Sleep(1);
+                continue;
+            }
+
+            // 古い共有情報による再生許可が拒否されることを確認する。
+            if (staleMotionObserved &&
+                !stalePermissionRejected &&
+                sharingSuppressed.load())
+            {
+                if (state.playSession.load() == 0 &&
+                    state.progress.load() ==
+                    ReplayProgress::Guiding &&
+                    mainStatus.motion.updateSequence ==
+                    frozenMotion.updateSequence &&
+                    mainStatus.motion.updatedAt ==
+                    frozenMotion.updatedAt &&
+                    !mainStatus.servoTimedOut &&
+                    !state.hasFaultNotification())
+                {
+                    stalePermissionRejected = true;
+
+                    // 拒否確認後に共有更新を再開する。
+                    suppressSharing.store(false);
+                }
+            }
+
+            // 共有更新回復後の新鮮な情報を確認する。
+            if (stalePermissionRejected &&
+                mainStatus.motion.valid &&
+                mainStatus.motion.targetValid &&
+                mainStatus.motion.updateSequence >
+                frozenMotion.updateSequence &&
+                now >= mainStatus.motion.updatedAt &&
+                now - mainStatus.motion.updatedAt <= 50)
+            {
+                freshMotionObserved = true;
+
+                if (state.playSession.load() == 1)
+                {
+                    freshPermissionAccepted = true;
+                }
+            }
+
+            Sleep(1);
+        }
+
+        const bool releasedInTime =
+            state.canModifyData() &&
+            GetTickCount64() - startedAt < 5000;
+
+        // 試験失敗時の終了処理。
+        if (!releasedInTime)
+        {
+            state.tryRequestStop(1);
+            abortWorker.store(true);
+            suppressSharing.store(false);
+        }
+
+        worker.join();
+
+        // 鮮度低下による再生拒否と回復後の正常終了を確認する。
+        if (!check("I506 Concurrent motion freshness recovery",
+            initialMotionObserved &&
+            suppressionRequested &&
+            suppressionConfirmed &&
+            staleMotionObserved &&
+            stalePermissionRejected &&
+            freshMotionObserved &&
+            freshPermissionAccepted &&
+            guidingObserved &&
+            playingObserved &&
+            servoFinished &&
+            releasedInTime &&
+            !mainStatus.servoTimedOut &&
+            !mainStatus.stopRequested &&
+            !state.hasFaultNotification() &&
+            state.stopSession.load() == 0 &&
+            state.progress.load() == ReplayProgress::Stopped &&
+            state.releasedSession.load() == 1 &&
+            state.dataLifetime ==
+            ReplayDataLifetime::Unpublished &&
+            servo.trajectory == nullptr &&
+            servo.trajectorySession == 0 &&
+            servo.closedSession == 1 &&
+            !servo.targetValid &&
+            !servo.playbackTimeValid &&
+            !servo.playbackSampleValid))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I5 Concurrent motion freshness tests: 1 passed, 0 failed\n");
+
     return 0;
 }
 
