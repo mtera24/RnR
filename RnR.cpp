@@ -10289,6 +10289,19 @@ struct IntegrationDeviceState
     bool readSucceeded = true;
 };
 
+// 力覚無効実機接続試験用のコールバック接続情報。
+// 各オブジェクトの所有権は保持しない。
+struct ReplayDeviceTestContext
+{
+    ReplayStateManagement& state;
+    ReplayWatchdog& watchdog;
+    ReplayMotionSharing& sharing;
+    IntegrationServoStatus& servoStatus;
+
+    // 公開される軌道データへの読み取り専用参照。
+    const std::vector<MotionSample>& trajectory;
+};
+
 // サーボ側基本制御処理の1反復を実行する。
 // true：処理継続、false：セッション終了。
 static bool updateIntegrationServoControl(
@@ -10649,6 +10662,43 @@ static bool updateIntegrationServoControl(
     }
 
     return true;
+}
+
+// 力覚無効実機接続試験専用のサーボコールバック。
+// デバイス位置を取得し、既存のReplay制御機構へ渡す。
+// 力覚の計算および出力は行わない。
+static HDCallbackCode HDCALLBACK replayDeviceTestCallback(void* data)
+{
+    ReplayDeviceTestContext* context =
+        static_cast<ReplayDeviceTestContext*>(data);
+
+    IntegrationDeviceState device{};
+
+    HHD hHD = hdGetCurrentDevice();
+
+    hdBeginFrame(hHD);
+
+    hdGetDoublev(HD_CURRENT_POSITION, device.position);
+
+    hdEndFrame(hHD);
+
+    // デバイス異常の処理は既存のサーボ側制御機構に委ねる。
+    HDErrorInfo error = hdGetError();
+
+    device.readSucceeded = !HD_DEVICE_ERROR(error);
+
+    const bool continued = updateIntegrationServoControl(
+        context->state,
+        context->watchdog,
+        context->servoStatus,
+        GetTickCount64(),
+        &context->sharing,
+        &device,
+        &context->trajectory);
+
+    return continued
+        ? HD_CALLBACK_CONTINUE
+        : HD_CALLBACK_DONE;
 }
 
 /*******************************************************************************
@@ -15354,6 +15404,36 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I5 Concurrent motion freshness tests: 1 passed, 0 failed\n");
+
+    // 実機接続用構造体の参照先を確認する。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationServoStatus servo;
+        std::vector<MotionSample> data;
+
+        ReplayDeviceTestContext context{
+            state,
+            watchdog,
+            sharing,
+            servo,
+            data
+        };
+
+        if (!check("I6-CTX Device test context references",
+            &context.state == &state &&
+            &context.watchdog == &watchdog &&
+            &context.sharing == &sharing &&
+            &context.servoStatus == &servo &&
+            &context.trajectory == &data))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "I6 Context tests: 1 passed, 0 failed\n");
 
     return 0;
 }
