@@ -10735,6 +10735,33 @@ static HHD initializeReplayDeviceTest()
     return hHD;
 }
 
+// スケジューラ開始直前に力覚無効状態を確認する。
+static bool confirmReplayDeviceForceDisabled()
+{
+    const HDboolean forceEnabled =
+        hdIsEnabled(HD_FORCE_OUTPUT);
+
+    HDErrorInfo error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to check force output before scheduler start.");
+
+        return false;
+    }
+
+    if (forceEnabled)
+    {
+        fprintf(stderr,
+            "Force output is enabled. Scheduler start aborted.\n");
+
+        return false;
+    }
+
+    return true;
+}
+
 // 力覚無効実機接続試験専用のサーボコールバック。
 // デバイス位置を取得し、既存のReplay制御機構へ渡す。
 // 力覚の計算および出力は行わない。
@@ -10771,6 +10798,66 @@ static HDCallbackCode HDCALLBACK replayDeviceTestCallback(void* data)
     return continued
         ? HD_CALLBACK_CONTINUE
         : HD_CALLBACK_DONE;
+}
+
+// 力覚無効実機接続試験専用のデバイス終了処理。
+// 軌道参照終了および接続用構造体の寿命は呼び出し側で管理する。
+static bool releaseReplayDeviceTest(
+    HHD hHD,
+    HDSchedulerHandle callbackHandle,
+    bool schedulerStartAttempted,
+    bool callbackCompleted)
+{
+    bool success = true;
+    HDErrorInfo error;
+
+    // スケジューラ開始を試みた場合は停止処理を行う。
+    if (schedulerStartAttempted)
+    {
+        hdStopScheduler();
+
+        error = hdGetError();
+
+        if (HD_DEVICE_ERROR(error))
+        {
+            hduPrintError(stderr, &error,
+                "Failed to stop replay test scheduler.");
+
+            success = false;
+        }
+    }
+
+    // 終了確認済みのコールバックは登録解除不要。
+    if (callbackHandle != HD_INVALID_HANDLE &&
+        !callbackCompleted)
+    {
+        hdUnschedule(callbackHandle);
+
+        error = hdGetError();
+
+        if (HD_DEVICE_ERROR(error))
+        {
+            hduPrintError(stderr, &error,
+                "Failed to unschedule replay test callback.");
+
+            success = false;
+        }
+    }
+
+    // 途中で異常が発生してもデバイス解放を試みる。
+    hdDisableDevice(hHD);
+
+    error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to disable replay test device.");
+
+        success = false;
+    }
+
+    return success;
 }
 
 /*******************************************************************************
