@@ -29,6 +29,7 @@ Description:
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <cstdlib>
 #include <assert.h>
 #include <string.h>
 
@@ -10858,6 +10859,176 @@ static bool releaseReplayDeviceTest(
     }
 
     return success;
+}
+
+// 力覚無効実機接続試験専用のメイン側処理。
+static int runReplayDeviceTest()
+{
+    // メイン側・サーボ側の共有管理情報を準備する。
+    ReplayStateManagement state;
+    ReplayWatchdog watchdog;
+    ReplayMotionSharing sharing;
+    IntegrationMainStatus mainStatus{};
+    IntegrationServoStatus servoStatus{};
+    std::vector<MotionSample> trajectory;
+
+    // コールバックに渡す接続用構造体を準備する。
+    ReplayDeviceTestContext context{
+        state,
+        watchdog,
+        sharing,
+        servoStatus,
+        trajectory
+    };
+
+    // 力覚無効状態でデバイスを初期化する。
+    HHD hHD = initializeReplayDeviceTest();
+
+    if (hHD == HD_INVALID_HANDLE)
+    {
+        return EXIT_FAILURE;
+    }
+
+    // 力覚出力を行わない専用コールバックを登録する。
+    HDSchedulerHandle callbackHandle = hdScheduleAsynchronous(
+        replayDeviceTestCallback,
+        &context,
+        HD_MAX_SCHEDULER_PRIORITY);
+
+    HDErrorInfo error = hdGetError();
+
+    // 登録失敗時はスケジューラを開始せず終了する。
+    if (callbackHandle == HD_INVALID_HANDLE ||
+        HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to register replay test callback.");
+
+        releaseReplayDeviceTest(
+            hHD,
+            callbackHandle,
+            false,
+            false);
+
+        return EXIT_FAILURE;
+    }
+
+    // スケジューラ開始前に力覚無効状態を再確認する。
+    if (!confirmReplayDeviceForceDisabled())
+    {
+        releaseReplayDeviceTest(
+            hHD,
+            callbackHandle,
+            false,
+            false);
+
+        return EXIT_FAILURE;
+    }
+
+    // 固定試験軌道100点を準備・検証・公開し、
+    // 生存監視を開始して開始要求を発行する。
+    if (!startIntegrationMainControl(
+        state,
+        watchdog,
+        trajectory,
+        GetTickCount64(),
+        100))
+    {
+        watchdog.stopMonitoring();
+
+        releaseReplayDeviceTest(
+            hHD,
+            callbackHandle,
+            false,
+            false);
+
+        return EXIT_FAILURE;
+    }
+
+    // スケジューラを開始する。
+    hdStartScheduler();
+
+    error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to start replay test scheduler.");
+
+        state.tryRequestStop(1);
+        state.tryQuarantineData();
+
+        releaseReplayDeviceTest(
+            hHD,
+            callbackHandle,
+            true,
+            false);
+
+        // 開始失敗時はコールバックの参照終了を保証できない。
+        std::_Exit(EXIT_FAILURE);
+    }
+
+    bool callbackCompleted = false;
+
+    // 暫定処理：開始直後に停止を要求する。
+    const uint64_t stopStartedAt = GetTickCount64();
+
+    while (true)
+    {
+        const uint64_t now = GetTickCount64();
+
+        updateIntegrationMainControl(
+            state,
+            watchdog,
+            sharing,
+            mainStatus,
+            trajectory,
+            now,
+            false,
+            true,
+            DEVICE_TEST_ARRIVAL_DISTANCE_MM);
+
+        callbackCompleted =
+            !hdWaitForCompletion(
+                callbackHandle,
+                HD_WAIT_CHECK_STATUS);
+
+        // 軌道参照終了とコールバック終了の両方を確認する。
+        if (state.canModifyData() && callbackCompleted)
+        {
+            break;
+        }
+
+        // 既存設計の停止応答期限を使用する。
+        if (now - stopStartedAt >= 200)
+        {
+            state.tryQuarantineData();
+            break;
+        }
+
+        Sleep(1);
+    }
+
+    // SDK終了処理を実行する。
+    releaseReplayDeviceTest(
+        hHD,
+        callbackHandle,
+        true,
+        callbackCompleted);
+
+    // 参照終了を確認できない場合は通常の破棄を行わない。
+    if (!state.canModifyData() || !callbackCompleted)
+    {
+        fprintf(stderr,
+            "Replay test reference release could not be confirmed.\n");
+
+        std::_Exit(EXIT_FAILURE);
+    }
+
+    watchdog.stopMonitoring();
+
+    // 接続試験未完成のため成功扱いにしない。
+    return EXIT_FAILURE;
 }
 
 /*******************************************************************************
