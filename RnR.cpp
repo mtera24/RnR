@@ -9860,6 +9860,10 @@ struct IntegrationMainStatus
     uint64_t stopRequestedAt = 0;
 };
 
+// オフライン試験および力覚無効実機接続試験の到達許容距離。
+static constexpr double INTEGRATION_ARRIVAL_DISTANCE_MM = 0.1;
+static constexpr double DEVICE_TEST_ARRIVAL_DISTANCE_MM = 10.0;
+
 // メイン側監視処理の1反復を実行する。
 // 時刻および利用者操作はオフライン試験で模擬する。
 static void updateIntegrationMainControl(
@@ -9870,13 +9874,13 @@ static void updateIntegrationMainControl(
     const std::vector<MotionSample>& data,
     uint64_t now,
     bool userPermitted,
-    bool userRequestedStop)
+    bool userRequestedStop,
+    double arrivalDistanceMm = INTEGRATION_ARRIVAL_DISTANCE_MM)
 {
-    // オフライン試験専用の設定値。
+    // 統合試験共通の設定値。
     constexpr uint64_t SERVO_TIMEOUT_MS = 100;
     constexpr uint64_t STOP_TIMEOUT_MS = 200;
     constexpr uint64_t MOTION_MAX_AGE_MS = 50;
-    constexpr double ARRIVAL_DISTANCE_MM = 0.1;
 
     // 参照終了済みの場合は凍結を解除する。
     if (state.tryReleaseData())
@@ -9971,7 +9975,7 @@ static void updateIntegrationMainControl(
 
     // 開始位置到達と利用者の明示的許可を確認する。
     if (distanceSquared <=
-        ARRIVAL_DISTANCE_MM * ARRIVAL_DISTANCE_MM &&
+        arrivalDistanceMm * arrivalDistanceMm &&
         userPermitted)
     {
         state.tryRequestPlay(1, true);
@@ -10311,7 +10315,8 @@ static bool updateIntegrationServoControl(
     uint64_t now,
     ReplayMotionSharing* sharing = nullptr,
     const IntegrationDeviceState* device = nullptr,
-    const std::vector<MotionSample>* trajectory = nullptr)
+    const std::vector<MotionSample>* trajectory = nullptr,
+    double arrivalDistanceMm = INTEGRATION_ARRIVAL_DISTANCE_MM)
 {
     // オフライン試験専用の生存監視上限。
     constexpr uint64_t MAIN_TIMEOUT_MS = 100;
@@ -10445,12 +10450,10 @@ static bool updateIntegrationServoControl(
                 distanceSquared += difference * difference;
             }
 
-            // オフライン試験専用の到達許容距離。
-            constexpr double ARRIVAL_DISTANCE_MM = 0.1;
-
+            // 指定された到達許容距離を使用する。
             const bool arrived =
                 distanceSquared <=
-                ARRIVAL_DISTANCE_MM * ARRIVAL_DISTANCE_MM;
+                arrivalDistanceMm * arrivalDistanceMm;
 
             // 停止要求を再確認してからPlayingへ遷移する。
             if (!state.hasPendingStopRequest(session) &&
@@ -10664,6 +10667,74 @@ static bool updateIntegrationServoControl(
     return true;
 }
 
+// 力覚無効実機接続試験専用のデバイス初期化処理。
+// 成功時は初期化済みハンドルを呼び出し側へ返す。
+// スケジューラの開始およびコールバック登録は行わない。
+static HHD initializeReplayDeviceTest()
+{
+    HDErrorInfo error;
+
+    HHD hHD = hdInitDevice(HD_DEFAULT_DEVICE);
+
+    error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error) ||
+        hHD == HD_INVALID_HANDLE)
+    {
+        hduPrintError(stderr, &error,
+            "Failed to initialize replay test device.");
+
+        return HD_INVALID_HANDLE;
+    }
+
+    // キャリブレーション前に力覚出力を明示的に無効化する。
+    hdDisable(HD_FORCE_OUTPUT);
+
+    error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error))
+    {
+        hduPrintError(stderr, &error,
+            "Failed to disable force output.");
+
+        hdDisableDevice(hHD);
+
+        return HD_INVALID_HANDLE;
+    }
+
+    // 力覚出力が無効であることを確認する。
+    const HDboolean forceEnabled =
+        hdIsEnabled(HD_FORCE_OUTPUT);
+
+    error = hdGetError();
+
+    if (HD_DEVICE_ERROR(error) || forceEnabled)
+    {
+        if (HD_DEVICE_ERROR(error))
+        {
+            hduPrintError(stderr, &error,
+                "Failed to check force output state.");
+        }
+
+        fprintf(stderr,
+            "Force output could not be confirmed disabled.\n");
+
+        hdDisableDevice(hHD);
+
+        return HD_INVALID_HANDLE;
+    }
+
+    // 既存のキャリブレーション処理を再利用する。
+    if (!initDemo())
+    {
+        hdDisableDevice(hHD);
+
+        return HD_INVALID_HANDLE;
+    }
+
+    return hHD;
+}
+
 // 力覚無効実機接続試験専用のサーボコールバック。
 // デバイス位置を取得し、既存のReplay制御機構へ渡す。
 // 力覚の計算および出力は行わない。
@@ -10694,7 +10765,8 @@ static HDCallbackCode HDCALLBACK replayDeviceTestCallback(void* data)
         GetTickCount64(),
         &context->sharing,
         &device,
-        &context->trajectory);
+        &context->trajectory,
+        DEVICE_TEST_ARRIVAL_DISTANCE_MM);
 
     return continued
         ? HD_CALLBACK_CONTINUE
@@ -11655,6 +11727,110 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I3 normal control tests: 6 passed, 0 failed\n");
+
+    // I6：実機接続試験用の到達許容距離を検証する。
+    {
+        ReplayStateManagement state;
+        ReplayWatchdog watchdog;
+        ReplayMotionSharing sharing;
+        IntegrationMainStatus status;
+        IntegrationServoStatus servo;
+        IntegrationDeviceState device;
+        std::vector<MotionSample> data;
+
+        if (!startIntegrationMainControl(
+            state, watchdog, data, GetTickCount64()))
+        {
+            return 1;
+        }
+
+        // 開始位置から10.1mm離れた位置を模擬する。
+        device.position[0] = 10.1;
+
+        if (!updateIntegrationServoControl(
+            state, watchdog, servo, GetTickCount64(),
+            &sharing, &device, &data,
+            DEVICE_TEST_ARRIVAL_DISTANCE_MM))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), true, false,
+            DEVICE_TEST_ARRIVAL_DISTANCE_MM);
+
+        if (!check("I6-ARR-A Main rejects outside threshold",
+            state.progress.load() == ReplayProgress::Guiding &&
+            state.playSession.load() == 0))
+        {
+            return 1;
+        }
+
+        // 到達許容距離の境界である10mmへ移動する。
+        device.position[0] = 10.0;
+
+        if (!updateIntegrationServoControl(
+            state, watchdog, servo, GetTickCount64(),
+            &sharing, &device, &data,
+            DEVICE_TEST_ARRIVAL_DISTANCE_MM))
+        {
+            return 1;
+        }
+
+        updateIntegrationMainControl(
+            state, watchdog, sharing, status,
+            data, GetTickCount64(), true, false,
+            DEVICE_TEST_ARRIVAL_DISTANCE_MM);
+
+        if (!check("I6-ARR-B Main accepts threshold boundary",
+            state.playSession.load() == 1))
+        {
+            return 1;
+        }
+
+        // 再生許可後に許容距離の外へ移動する。
+        device.position[0] = 10.1;
+
+        if (!check("I6-ARR-C Servo rejects outside threshold",
+            updateIntegrationServoControl(
+                state, watchdog, servo, GetTickCount64(),
+                &sharing, &device, &data,
+                DEVICE_TEST_ARRIVAL_DISTANCE_MM) &&
+            state.progress.load() == ReplayProgress::Guiding))
+        {
+            return 1;
+        }
+
+        // 再び境界へ到達する。
+        device.position[0] = 10.0;
+
+        if (!check("I6-ARR-D Servo accepts threshold boundary",
+            updateIntegrationServoControl(
+                state, watchdog, servo, GetTickCount64(),
+                &sharing, &device, &data,
+                DEVICE_TEST_ARRIVAL_DISTANCE_MM) &&
+            state.progress.load() == ReplayProgress::Playing))
+        {
+            return 1;
+        }
+
+        // 停止要求を発行し、軌道参照を終了する。
+        if (!state.tryRequestStop(1) ||
+            updateIntegrationServoControl(
+                state, watchdog, servo, GetTickCount64(),
+                &sharing, &device, &data,
+                DEVICE_TEST_ARRIVAL_DISTANCE_MM) ||
+            !state.tryReleaseData())
+        {
+            return 1;
+        }
+
+        watchdog.stopMonitoring();
+    }
+
+    fprintf(stderr,
+        "I6 Arrival threshold tests: 4 passed, 0 failed\n");
 
     // I3：異常通知による停止処理の試験。
     {
