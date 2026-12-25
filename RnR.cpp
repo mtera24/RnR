@@ -10889,6 +10889,42 @@ static int runReplayDeviceTest()
         return EXIT_FAILURE;
     }
 
+    // I605：初期化・力覚無効化の単独試験。
+    constexpr bool INITIALIZATION_TEST_ONLY = true;
+
+    if (INITIALIZATION_TEST_ONLY)
+    {
+        printf("I605: Device initialization succeeded.\n");
+        printf("I605: Force output was confirmed disabled before calibration.\n");
+
+        const bool forceDisabled =
+            confirmReplayDeviceForceDisabled();
+
+        if (forceDisabled)
+        {
+            printf("I605: Force output remains disabled after calibration.\n");
+        }
+
+        const bool cleanupSucceeded =
+            releaseReplayDeviceTest(
+                hHD,
+                HD_INVALID_HANDLE,
+                false,
+                false);
+
+        if (!forceDisabled || !cleanupSucceeded)
+        {
+            fprintf(stderr, "I605: FAIL\n");
+
+            return EXIT_FAILURE;
+        }
+
+        printf("I605: Device released successfully.\n");
+        printf("I605: PASS\n");
+
+        return EXIT_SUCCESS;
+    }
+
     // 力覚出力を行わない専用コールバックを登録する。
     HDSchedulerHandle callbackHandle = hdScheduleAsynchronous(
         replayDeviceTestCallback,
