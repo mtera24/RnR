@@ -10969,12 +10969,71 @@ static int runReplayDeviceTest()
     }
 
     bool callbackCompleted = false;
+    bool userPermitted = false;
+    bool userRequestedStop = false;
 
-    // 暫定処理：開始直後に停止を要求する。
-    const uint64_t stopStartedAt = GetTickCount64();
+    ReplayProgress previousProgress = ReplayProgress::Idle;
 
+    // 詳細表示の更新間隔を200msとする。
+    constexpr uint64_t DISPLAY_INTERVAL_MS = 200;
+    uint64_t lastDisplayAt = GetTickCount64();
+
+    printf("G: Permit playback. Q: Stop.\n");
+    printf("Move the stylus to the starting position.\n");
+
+    // 通常監視ループ。
     while (true)
     {
+        // 状態遷移時のみ状態名を表示する。
+        const ReplayProgress currentProgress =
+            state.progress.load(std::memory_order_seq_cst);
+
+        if (currentProgress != previousProgress)
+        {
+            switch (currentProgress)
+            {
+            case ReplayProgress::Idle:
+                printf("Replay state: Idle\n");
+                break;
+
+            case ReplayProgress::Guiding:
+                printf("Replay state: Guiding\n");
+                break;
+
+            case ReplayProgress::Playing:
+                printf("Replay state: Playing\n");
+                break;
+
+            case ReplayProgress::Stopping:
+                printf("Replay state: Stopping\n");
+                break;
+
+            case ReplayProgress::Stopped:
+                printf("Replay state: Stopped\n");
+                break;
+
+            case ReplayProgress::Fault:
+                printf("Replay state: Fault\n");
+                break;
+            }
+
+            previousProgress = currentProgress;
+        }
+        // キー入力を非待機で取得する。
+        if (_kbhit())
+        {
+            const int key = _getch();
+
+            if (key == 'g' || key == 'G')
+            {
+                userPermitted = true;
+            }
+            else if (key == 'q' || key == 'Q')
+            {
+                userRequestedStop = true;
+            }
+        }
+
         const uint64_t now = GetTickCount64();
 
         updateIntegrationMainControl(
@@ -10984,9 +11043,48 @@ static int runReplayDeviceTest()
             mainStatus,
             trajectory,
             now,
-            false,
-            true,
+            userPermitted,
+            userRequestedStop,
             DEVICE_TEST_ARRIVAL_DISTANCE_MM);
+
+        // 詳細表示は最大5Hzとする。
+        if (VerboseMode &&
+            now - lastDisplayAt >= DISPLAY_INTERVAL_MS)
+        {
+            lastDisplayAt = now;
+
+            const ReplayMotionSnapshot& motion =
+                mainStatus.motion;
+
+            // 有効かつ新鮮な共有情報のみ表示する。
+            if (motion.valid &&
+                motion.updateSequence != 0 &&
+                now >= motion.updatedAt &&
+                now - motion.updatedAt <= 50 &&
+                !mainStatus.stopRequested &&
+                !state.canModifyData())
+            {
+                printf(
+                    "Current: (%.2f, %.2f, %.2f) mm\n",
+                    motion.currentPosition[0],
+                    motion.currentPosition[1],
+                    motion.currentPosition[2]);
+
+                if (motion.targetValid)
+                {
+                    printf(
+                        "Target: (%.2f, %.2f, %.2f) mm\n",
+                        motion.targetPosition[0],
+                        motion.targetPosition[1],
+                        motion.targetPosition[2]);
+                }
+
+                printf(
+                    "Elapsed: %llu ms\n",
+                    static_cast<unsigned long long>(
+                        motion.elapsedTimeMs));
+            }
+        }
 
         callbackCompleted =
             !hdWaitForCompletion(
@@ -10999,8 +11097,24 @@ static int runReplayDeviceTest()
             break;
         }
 
-        // 既存設計の停止応答期限を使用する。
-        if (now - stopStartedAt >= 200)
+        // コールバックが終了しても参照終了が未確認なら、
+        // 既存の隔離・異常終了処理へ進む。
+        if (callbackCompleted)
+        {
+            state.tryReleaseData();
+
+            if (!state.canModifyData())
+            {
+                state.tryQuarantineData();
+            }
+
+            break;
+        }
+
+        // 既存I3の停止要求時刻を使用する。
+        if (mainStatus.stopRequested &&
+            now >= mainStatus.stopRequestedAt &&
+            now - mainStatus.stopRequestedAt >= 200)
         {
             state.tryQuarantineData();
             break;
@@ -11009,12 +11123,35 @@ static int runReplayDeviceTest()
         Sleep(1);
     }
 
-    // SDK終了処理を実行する。
-    releaseReplayDeviceTest(
-        hHD,
-        callbackHandle,
-        true,
-        callbackCompleted);
+    // SDK終了処理の前に参照終了を再確認する。
+    state.tryReleaseData();
+
+    if (!callbackCompleted)
+    {
+        callbackCompleted =
+            !hdWaitForCompletion(
+                callbackHandle,
+                HD_WAIT_CHECK_STATUS);
+    }
+
+    // SDK終了処理を実行し、成否を保持する。
+    const bool cleanupSucceeded =
+        releaseReplayDeviceTest(
+            hHD,
+            callbackHandle,
+            true,
+            callbackCompleted);
+
+    // 終了処理中に届いた軌道参照終了通知も確認する。
+    state.tryReleaseData();
+
+    // 保持された異常通知を最終確認する。
+    const bool faultDetected =
+        state.getFaultNotification(
+            mainStatus.faultSession,
+            mainStatus.faultCode);
+
+    watchdog.stopMonitoring();
 
     // 参照終了を確認できない場合は通常の破棄を行わない。
     if (!state.canModifyData() || !callbackCompleted)
@@ -11022,13 +11159,24 @@ static int runReplayDeviceTest()
         fprintf(stderr,
             "Replay test reference release could not be confirmed.\n");
 
+        fflush(stderr);
         std::_Exit(EXIT_FAILURE);
     }
 
-    watchdog.stopMonitoring();
+    // 異常通知・生存監視・SDK終了処理の結果を確認する。
+    if (faultDetected ||
+        mainStatus.servoTimedOut ||
+        !cleanupSucceeded)
+    {
+        fprintf(stderr,
+            "Replay device test failed.\n");
 
-    // 接続試験未完成のため成功扱いにしない。
-    return EXIT_FAILURE;
+        return EXIT_FAILURE;
+    }
+
+    printf("Replay device test completed.\n");
+
+    return EXIT_SUCCESS;
 }
 
 /*******************************************************************************
