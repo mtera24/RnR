@@ -11008,6 +11008,9 @@ static int runReplayDeviceTest()
     bool userPermitted = false;
     bool userRequestedStop = false;
 
+    // 詳細表示の固定行が表示されているかを保持する。
+    bool displayLineActive = false;
+
     ReplayProgress previousProgress = ReplayProgress::Idle;
 
     // 詳細表示の更新間隔を200msとする。
@@ -11026,6 +11029,13 @@ static int runReplayDeviceTest()
 
         if (currentProgress != previousProgress)
         {
+            // 固定行の表示を終了してから状態名を表示する。
+            if (displayLineActive)
+            {
+                printf("\n");
+                displayLineActive = false;
+            }
+
             switch (currentProgress)
             {
             case ReplayProgress::Idle:
@@ -11100,8 +11110,9 @@ static int runReplayDeviceTest()
                 !mainStatus.stopRequested &&
                 !state.canModifyData())
             {
+                // 復帰文字で同じ行の先頭から表示を更新する。
                 printf(
-                    "Current: (%.2f, %.2f, %.2f) mm\n",
+                    "\rC:(%6.1f,%6.1f,%6.1f)",
                     motion.currentPosition[0],
                     motion.currentPosition[1],
                     motion.currentPosition[2]);
@@ -11109,16 +11120,24 @@ static int runReplayDeviceTest()
                 if (motion.targetValid)
                 {
                     printf(
-                        "Target: (%.2f, %.2f, %.2f) mm\n",
+                        " T:(%6.1f,%6.1f,%6.1f)",
                         motion.targetPosition[0],
                         motion.targetPosition[1],
                         motion.targetPosition[2]);
                 }
+                else
+                {
+                    printf(
+                        " T:(   N/A,   N/A,   N/A)");
+                }
 
                 printf(
-                    "Elapsed: %llu ms\n",
+                    " E:%6llu ms",
                     static_cast<unsigned long long>(
                         motion.elapsedTimeMs));
+
+                fflush(stdout);
+                displayLineActive = true;
             }
         }
 
@@ -11157,6 +11176,13 @@ static int runReplayDeviceTest()
         }
 
         Sleep(1);
+    }
+
+    // 固定行の表示を終了する。
+    if (displayLineActive)
+    {
+        printf("\n");
+        fflush(stdout);
     }
 
     // SDK終了処理の前に参照終了を再確認する。
@@ -11204,6 +11230,26 @@ static int runReplayDeviceTest()
         mainStatus.servoTimedOut ||
         !cleanupSucceeded)
     {
+        // 異常終了の原因を個別に表示する。
+        if (faultDetected)
+        {
+            fprintf(stderr,
+                "Replay fault code: %u\n",
+                static_cast<unsigned int>(mainStatus.faultCode));
+        }
+
+        if (mainStatus.servoTimedOut)
+        {
+            fprintf(stderr,
+                "Replay servo heartbeat timed out.\n");
+        }
+
+        if (!cleanupSucceeded)
+        {
+            fprintf(stderr,
+                "Replay device cleanup failed.\n");
+        }
+
         fprintf(stderr,
             "Replay device test failed.\n");
 
