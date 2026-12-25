@@ -11463,6 +11463,15 @@ if (invalidArguments)
 // 言語指定・Verbose指定は許可する。
 if (testReplayDevice)
 {
+    // 対応していない言語指定を拒否する。
+    if (strcmp(Language, "ja") != 0 &&
+        strcmp(Language, "en") != 0)
+    {
+        fprintf(stderr, "Invalid command line arguments.\n");
+
+        return 1;
+    }
+
     if (recordMode ||
         resampleMode ||
         autoPlay ||
@@ -11889,14 +11898,10 @@ if (VerboseMode) {
 }
 
 // Replay実機接続試験専用処理。
-// 実機接続処理が完成するまではTouchを初期化せず終了する。
+// 通常Replayとは独立した力覚無効接続試験を実行する。
 if (testReplayDevice)
 {
-    fprintf(stderr,
-        "--test-replay-device: device integration "
-        "is not implemented yet.\n");
-
-    return 1;
+    return runReplayDeviceTest();
 }
 
 // Replay統合試験専用処理をTouch初期化前に実行する。
