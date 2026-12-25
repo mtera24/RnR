@@ -10890,7 +10890,7 @@ static int runReplayDeviceTest()
     }
 
     // I605：初期化・力覚無効化の単独試験。
-    constexpr bool INITIALIZATION_TEST_ONLY = true;
+    constexpr bool INITIALIZATION_TEST_ONLY = false;
 
     if (INITIALIZATION_TEST_ONLY)
     {
