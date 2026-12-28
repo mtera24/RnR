@@ -9756,10 +9756,15 @@ static bool prepareIntegrationTestData(
     }
 
     // 固定試験軌道のサンプル数を確認する。
-    if (sampleCount < 3 || sampleCount > 100)
+    if (sampleCount < 3 ||
+        (sampleCount > 100 && sampleCount != 1000))
     {
         return false;
     }
+
+    // 1,000点の場合は実機停止試験用の長時間軌道とする。
+    const bool longTrajectory = (sampleCount == 1000);
+    const double stepDistanceMm = longTrajectory ? 0.05 : 0.5;
 
     // 固定試験データを一時領域に生成する。
     std::vector<MotionSample> candidate(sampleCount);
@@ -9768,13 +9773,15 @@ static bool prepareIntegrationTestData(
     {
         candidate[i].time_ms = i * 10;
         candidate[i].position[0] =
-            static_cast<double>(i) * 0.5;
+            static_cast<double>(i) * stepDistanceMm;
     }
 
-    // オフライン試験専用の仮想安全制限値。
+    // 試験専用の仮想安全制限値。
     // 実機用の安全制限値ではない。
     const ReplaySafetyLimits limits{
-        100, 1000, 10, 5.0, 100.0, 1000.0,
+        longTrajectory ? 1000u : 100u,
+        longTrajectory ? 10000u : 1000u,
+        10, 5.0, 100.0, 1000.0,
         TEST_REPLAY_WORKSPACE
     };
 
@@ -10961,14 +10968,14 @@ static int runReplayDeviceTest()
         return EXIT_FAILURE;
     }
 
-    // 固定試験軌道100点を準備・検証・公開し、
+    // 固定試験軌道1000点を準備・検証・公開し、
     // 生存監視を開始して開始要求を発行する。
     if (!startIntegrationMainControl(
         state,
         watchdog,
         trajectory,
         GetTickCount64(),
-        100))
+        1000))
     {
         watchdog.stopMonitoring();
 
