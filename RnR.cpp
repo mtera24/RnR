@@ -160,6 +160,79 @@ static bool validateGravityWellParameters(
         *parameters.maxForceRate_N_s > 0.0;
 }
 
+// 現在位置と目標位置から上限制限済みのばね力を計算する。
+// 位置の単位はmm、力覚の単位はNとする。
+// 失敗時はゼロ力を返す。
+// 入力位置と出力力覚には別々の配列を使用する。
+static bool calculateGravityWellForce(
+    const GravityWellParameters& parameters,
+    const double(&currentPosition)[3],
+    const double(&targetPosition)[3],
+    double(&force)[3])
+{
+    // 失敗時に以前の力覚が残らないようにする。
+    force[0] = force[1] = force[2] = 0.0;
+
+    if (!validateGravityWellParameters(parameters))
+    {
+        return false;
+    }
+
+    double candidate[3] = {};
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        // 入力座標の妥当性を検査する。
+        if (!std::isfinite(currentPosition[axis]) ||
+            !std::isfinite(targetPosition[axis]))
+        {
+            return false;
+        }
+
+        // 変位とばね力を計算する。
+        const double displacement =
+            targetPosition[axis] - currentPosition[axis];
+
+        candidate[axis] =
+            *parameters.stiffness_N_mm * displacement;
+
+        if (!std::isfinite(displacement) ||
+            !std::isfinite(candidate[axis]))
+        {
+            return false;
+        }
+    }
+
+    // 力覚ベクトルの大きさを求める。
+    const double magnitude = std::hypot(
+        candidate[0], candidate[1], candidate[2]);
+
+    if (!std::isfinite(magnitude))
+    {
+        return false;
+    }
+
+    // 上限を超える場合は方向を維持して縮小する。
+    if (magnitude > *parameters.maxForce_N)
+    {
+        const double scale =
+            *parameters.maxForce_N / magnitude;
+
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            candidate[axis] *= scale;
+        }
+    }
+
+    // 正常な計算結果のみ出力へ反映する。
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        force[axis] = candidate[axis];
+    }
+
+    return true;
+}
+
 // オフライン単体試験専用の仮想安全可動範囲。
 // 実機の可動範囲を表すものではない。
 // 原点に対して非対称な直方体とする。
@@ -16245,6 +16318,246 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "P4-1 Parameter tests: 20 passed, 0 failed\n");
+
+    // P4-2：ばね力計算と力覚上限制限。
+    {
+        // オフライン試験専用の仮想設定値。
+        const GravityWellParameters parameters{
+            0.1, 1.0, 10.0
+        };
+
+        constexpr double tolerance = 1.0e-12;
+
+        const double current[3] = { 1.0, 2.0, 3.0 };
+        double target[3] = { 1.0, 2.0, 3.0 };
+        double force[3] = { 9.0, 9.0, 9.0 };
+
+        // 現在位置と目標位置が一致する場合。
+        if (!check("P411 Zero displacement",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // X軸正方向への変位。
+        target[0] = 6.0;
+
+        if (!check("P412-A Positive single-axis force",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            std::abs(force[0] - 0.5) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // X軸負方向への変位。
+        target[0] = -4.0;
+
+        if (!check("P412-B Negative single-axis force",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            std::abs(force[0] + 0.5) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // XYZ各軸に変位がある場合。
+        target[0] = 3.0;
+        target[1] = -1.0;
+        target[2] = 9.0;
+
+        if (!check("P413 Three-axis force",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            std::abs(force[0] - 0.2) <= tolerance &&
+            std::abs(force[1] + 0.3) <= tolerance &&
+            std::abs(force[2] - 0.6) <= tolerance))
+        {
+            return 1;
+        }
+
+        // 力覚の大きさが上限と一致する場合。
+        target[0] = 11.0;
+        target[1] = 2.0;
+        target[2] = 3.0;
+
+        if (!check("P414 Force at limit",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            std::abs(force[0] - 1.0) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 単一軸方向の力覚が上限を超える場合。
+        target[0] = -19.0;
+
+        if (!check("P415 Single-axis force clamping",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            std::abs(force[0] + 1.0) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // XYZ各軸の力覚を方向を維持して縮小する。
+        target[0] = 5.0;
+        target[1] = -4.0;
+        target[2] = 15.0;
+
+        if (!check("P416 Three-axis force clamping",
+            calculateGravityWellForce(
+                parameters, current, target, force) &&
+            std::abs(force[0] - 2.0 / 7.0) <= tolerance &&
+            std::abs(force[1] + 3.0 / 7.0) <= tolerance &&
+            std::abs(force[2] - 6.0 / 7.0) <= tolerance &&
+            std::abs(std::hypot(
+                force[0], force[1], force[2]) - 1.0)
+            <= tolerance))
+        {
+            return 1;
+        }
+
+        // 実機用の未設定パラメータを拒否する。
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P417-A Unconfigured parameters",
+            !calculateGravityWellForce(
+                GRAVITY_WELL_PARAMETERS,
+                current, target, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 設定済みでも不正な値は拒否する。
+        GravityWellParameters invalid = parameters;
+        invalid.stiffness_N_mm = -0.1;
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P417-B Invalid stiffness",
+            !calculateGravityWellForce(
+                invalid, current, target, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 現在位置にNaNが含まれる場合。
+        const double invalidCurrent[3] = {
+            1.0,
+            std::numeric_limits<double>::quiet_NaN(),
+            3.0
+        };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P418-A Nonfinite current position",
+            !calculateGravityWellForce(
+                parameters, invalidCurrent, target, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 目標位置に無限大が含まれる場合。
+        target[2] = std::numeric_limits<double>::infinity();
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P418-B Nonfinite target position",
+            !calculateGravityWellForce(
+                parameters, current, target, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 有限な座標同士の減算によるオーバーフロー。
+        const double largest =
+            (std::numeric_limits<double>::max)();
+
+        const double distantCurrent[3] = {
+            -largest, 0.0, 0.0
+        };
+
+        const double distantTarget[3] = {
+            largest, 0.0, 0.0
+        };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P419-A Displacement overflow",
+            !calculateGravityWellForce(
+                parameters,
+                distantCurrent, distantTarget, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 有限な変位とばね定数の乗算によるオーバーフロー。
+        GravityWellParameters extreme = parameters;
+        extreme.stiffness_N_mm = largest;
+
+        const double origin[3] = { 0.0, 0.0, 0.0 };
+        const double smallTarget[3] = { 2.0, 0.0, 0.0 };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P419-B Spring force overflow",
+            !calculateGravityWellForce(
+                extreme, origin, smallTarget, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 各力覚成分は有限だが、大きさが非有限となる場合。
+        const double diagonalTarget[3] = {
+            1.0, 1.0, 1.0
+        };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P419-C Force magnitude overflow",
+            !calculateGravityWellForce(
+                extreme, origin, diagonalTarget, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "P4-2 Force calculation tests: 14 passed, 0 failed\n");
 
     return 0;
 }
