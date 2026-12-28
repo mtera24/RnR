@@ -119,6 +119,47 @@ struct ReplaySafetyLimits
 // 設定根拠が確定するまでは全項目を未設定とする。
 static const ReplaySafetyLimits REPLAY_SAFETY_LIMITS{};
 
+// Gravity Wellの力覚制御パラメータ。
+// 未設定の項目はstd::nulloptで管理する。
+struct GravityWellParameters
+{
+    // ばね定数 [N/mm]
+    std::optional<double> stiffness_N_mm;
+
+    // 力覚ベクトルの大きさの上限 [N]
+    std::optional<double> maxForce_N;
+
+    // 力覚ベクトルの変化率の上限 [N/s]
+    std::optional<double> maxForceRate_N_s;
+};
+
+// 実機用の力覚制御パラメータ。
+// 設定根拠が確定するまでは全項目を未設定とする。
+static const GravityWellParameters GRAVITY_WELL_PARAMETERS{};
+
+// 力覚制御パラメータの設定状態と数値の妥当性を検査する。
+// 実機固有の安全制限値との適合性は別途確認する。
+static bool validateGravityWellParameters(
+    const GravityWellParameters& parameters)
+{
+    // 必須項目の未設定を拒否する。
+    if (!parameters.stiffness_N_mm.has_value() ||
+        !parameters.maxForce_N.has_value() ||
+        !parameters.maxForceRate_N_s.has_value())
+    {
+        return false;
+    }
+
+    // すべての設定値に有限かつ正の値を要求する。
+    return
+        std::isfinite(*parameters.stiffness_N_mm) &&
+        *parameters.stiffness_N_mm > 0.0 &&
+        std::isfinite(*parameters.maxForce_N) &&
+        *parameters.maxForce_N > 0.0 &&
+        std::isfinite(*parameters.maxForceRate_N_s) &&
+        *parameters.maxForceRate_N_s > 0.0;
+}
+
 // オフライン単体試験専用の仮想安全可動範囲。
 // 実機の可動範囲を表すものではない。
 // 原点に対して非対称な直方体とする。
@@ -16110,6 +16151,100 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "I6 Context tests: 1 passed, 0 failed\n");
+
+    // P4-1：力覚制御パラメータの妥当性検査。
+    {
+        // オフライン試験専用の仮想設定値。
+        // 実機での安全性を保証する値ではない。
+        const GravityWellParameters valid{
+            0.1,  // N/mm
+            1.0,  // N
+            10.0  // N/s
+        };
+
+        if (!check("P401 Valid parameters",
+            validateGravityWellParameters(valid)))
+        {
+            return 1;
+        }
+
+        if (!check("P402 Unconfigured device parameters",
+            !validateGravityWellParameters(
+                GRAVITY_WELL_PARAMETERS)))
+        {
+            return 1;
+        }
+
+        // 各項目を個別に未設定とする。
+        GravityWellParameters parameters = valid;
+        parameters.stiffness_N_mm.reset();
+
+        if (!check("P403-A Missing stiffness",
+            !validateGravityWellParameters(parameters)))
+        {
+            return 1;
+        }
+
+        parameters = valid;
+        parameters.maxForce_N.reset();
+
+        if (!check("P403-B Missing force limit",
+            !validateGravityWellParameters(parameters)))
+        {
+            return 1;
+        }
+
+        parameters = valid;
+        parameters.maxForceRate_N_s.reset();
+
+        if (!check("P403-C Missing force rate limit",
+            !validateGravityWellParameters(parameters)))
+        {
+            return 1;
+        }
+
+        // 各パラメータについて不正値を個別に検査する。
+        const double invalidValues[] = {
+            0.0,
+            -1.0,
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity(),
+            -std::numeric_limits<double>::infinity()
+        };
+
+        for (double value : invalidValues)
+        {
+            parameters = valid;
+            parameters.stiffness_N_mm = value;
+
+            if (!check("P404-A Invalid stiffness",
+                !validateGravityWellParameters(parameters)))
+            {
+                return 1;
+            }
+
+            parameters = valid;
+            parameters.maxForce_N = value;
+
+            if (!check("P404-B Invalid force limit",
+                !validateGravityWellParameters(parameters)))
+            {
+                return 1;
+            }
+
+            parameters = valid;
+            parameters.maxForceRate_N_s = value;
+
+            if (!check("P404-C Invalid force rate limit",
+                !validateGravityWellParameters(parameters)))
+            {
+                return 1;
+            }
+        }
+    }
+
+    fprintf(stderr,
+        "P4-1 Parameter tests: 20 passed, 0 failed\n");
 
     return 0;
 }
