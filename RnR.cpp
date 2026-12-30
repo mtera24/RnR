@@ -233,6 +233,107 @@ static bool calculateGravityWellForce(
     return true;
 }
 
+// 通常出力時の力覚ベクトルの変化量を制限する。
+// 前回力覚と目標力覚は上限制限済みとする。
+// 力覚の単位はN、経過時間の単位は秒とする。
+// 失敗時はゼロ力を返す。
+// 入力力覚と出力力覚には別々の配列を使用する。
+static bool limitGravityWellForceRate(
+    const GravityWellParameters& parameters,
+    const double(&previousForce)[3],
+    const double(&targetForce)[3],
+    double elapsedTime_s,
+    double(&force)[3])
+{
+    force[0] = force[1] = force[2] = 0.0;
+
+    // 設定値と経過時間の妥当性を検査する。
+    if (!validateGravityWellParameters(parameters) ||
+        !std::isfinite(elapsedTime_s) ||
+        elapsedTime_s < 0.0)
+    {
+        return false;
+    }
+
+    // 経過時間から許容変化量を求める。
+    const double maxChange =
+        *parameters.maxForceRate_N_s * elapsedTime_s;
+
+    if (!std::isfinite(maxChange))
+    {
+        return false;
+    }
+
+    double difference[3] = {};
+
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        // 入力力覚の妥当性を検査する。
+        if (!std::isfinite(previousForce[axis]) ||
+            !std::isfinite(targetForce[axis]))
+        {
+            return false;
+        }
+
+        difference[axis] =
+            targetForce[axis] - previousForce[axis];
+
+        if (!std::isfinite(difference[axis]))
+        {
+            return false;
+        }
+    }
+
+    // 力覚ベクトル全体の変化量を求める。
+    const double magnitude = std::hypot(
+        difference[0], difference[1], difference[2]);
+
+    if (!std::isfinite(magnitude))
+    {
+        return false;
+    }
+
+    double candidate[3] = {};
+
+    if (magnitude > maxChange)
+    {
+        // 許容変化量を超える場合は差分を縮小する。
+        const double scale = maxChange / magnitude;
+
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            candidate[axis] =
+                previousForce[axis] +
+                difference[axis] * scale;
+        }
+    }
+    else
+    {
+        // 許容変化量以内なら目標力覚をそのまま採用する。
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            candidate[axis] = targetForce[axis];
+        }
+    }
+
+    // 計算結果の妥当性を検査する。
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        if (!std::isfinite(candidate[axis]))
+        {
+            return false;
+        }
+    }
+
+    // 正常な計算結果のみ出力へ反映する。
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        force[axis] = candidate[axis];
+    }
+
+    return true;
+}
+
 // オフライン単体試験専用の仮想安全可動範囲。
 // 実機の可動範囲を表すものではない。
 // 原点に対して非対称な直方体とする。
@@ -16558,6 +16659,304 @@ if (testReplayIntegration)
 
     fprintf(stderr,
         "P4-2 Force calculation tests: 14 passed, 0 failed\n");
+
+    // P4-3：力覚変化量制限。
+    {
+        // オフライン試験専用の仮想設定値。
+        const GravityWellParameters parameters{
+            0.1, 1.0, 10.0
+        };
+
+        constexpr double tolerance = 1.0e-12;
+
+        const double previous[3] = { 0.2, 0.0, 0.0 };
+        double target[3] = { 0.2, 0.0, 0.0 };
+        double force[3] = { 9.0, 9.0, 9.0 };
+
+        // 前回力覚と目標力覚が一致する場合。
+        if (!check("P421 Unchanged force",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.02, force) &&
+            std::abs(force[0] - 0.2) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 変化量が許容変化量未満の場合。
+        target[0] = 0.3;
+
+        if (!check("P422 Below change limit",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.02, force) &&
+            std::abs(force[0] - 0.3) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 変化量が許容変化量と一致する場合。
+        target[0] = 0.4;
+
+        if (!check("P423 At change limit",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.02, force) &&
+            std::abs(force[0] - 0.4) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 変化量が許容変化量を超える場合。
+        target[0] = 1.0;
+
+        if (!check("P424 Above change limit",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.02, force) &&
+            std::abs(force[0] - 0.4) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 三軸方向の変化量を制限する。
+        target[0] = 0.4;
+        target[1] = -0.3;
+        target[2] = 0.6;
+
+        if (!check("P425 Three-axis change",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.035, force) &&
+            std::abs(force[0] - 0.3) <= tolerance &&
+            std::abs(force[1] + 0.15) <= tolerance &&
+            std::abs(force[2] - 0.3) <= tolerance))
+        {
+            return 1;
+        }
+
+        // 力覚が減少する場合。
+        target[0] = 0.0;
+        target[1] = 0.0;
+        target[2] = 0.0;
+
+        if (!check("P426 Decreasing force",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.01, force) &&
+            std::abs(force[0] - 0.1) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 力覚の方向が反転する場合。
+        target[0] = -0.8;
+
+        if (!check("P427 Force direction reversal",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.03, force) &&
+            std::abs(force[0] + 0.1) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 経過時間を長くした場合。
+        target[0] = 1.0;
+
+        if (!check("P428 Longer elapsed time",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.04, force) &&
+            std::abs(force[0] - 0.6) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 経過時間がゼロの場合は前回力覚を維持する。
+        if (!check("P429 Zero elapsed time",
+            limitGravityWellForceRate(
+                parameters, previous, target, 0.0, force) &&
+            std::abs(force[0] - 0.2) <= tolerance &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 力覚変化率上限が未設定の場合。
+        GravityWellParameters invalid = parameters;
+        invalid.maxForceRate_N_s.reset();
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P430 Missing force rate limit",
+            !limitGravityWellForceRate(
+                invalid, previous, target, 0.02, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 不正な経過時間を拒否する。
+        const double invalidTimes[] = {
+            -0.01,
+            std::numeric_limits<double>::quiet_NaN(),
+            std::numeric_limits<double>::infinity()
+        };
+
+        for (double elapsed : invalidTimes)
+        {
+            force[0] = force[1] = force[2] = 9.0;
+
+            if (!check("P431 Invalid elapsed time",
+                !limitGravityWellForceRate(
+                    parameters, previous, target,
+                    elapsed, force) &&
+                force[0] == 0.0 &&
+                force[1] == 0.0 &&
+                force[2] == 0.0))
+            {
+                return 1;
+            }
+        }
+
+        // 前回力覚にNaNが含まれる場合。
+        const double invalidPrevious[3] = {
+            std::numeric_limits<double>::quiet_NaN(),
+            0.0, 0.0
+        };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P432 Nonfinite previous force",
+            !limitGravityWellForceRate(
+                parameters, invalidPrevious, target,
+                0.02, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 目標力覚に無限大が含まれる場合。
+        target[2] = std::numeric_limits<double>::infinity();
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P433 Nonfinite target force",
+            !limitGravityWellForceRate(
+                parameters, previous, target,
+                0.02, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        const double largest =
+            (std::numeric_limits<double>::max)();
+
+        const double origin[3] = { 0.0, 0.0, 0.0 };
+
+        // 許容変化量の計算がオーバーフローする場合。
+        target[0] = 1.0;
+        target[1] = target[2] = 0.0;
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P434 Change limit overflow",
+            !limitGravityWellForceRate(
+                parameters, previous, target,
+                largest, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 力覚差分の計算がオーバーフローする場合。
+        const double extremePrevious[3] = {
+            -largest, 0.0, 0.0
+        };
+
+        const double extremeTarget[3] = {
+            largest, 0.0, 0.0
+        };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P435 Force difference overflow",
+            !limitGravityWellForceRate(
+                parameters, extremePrevious, extremeTarget,
+                0.02, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // 差分の各成分は有限だが、大きさが非有限となる場合。
+        const double extremeDiagonal[3] = {
+            largest, largest, 0.0
+        };
+
+        force[0] = force[1] = force[2] = 9.0;
+
+        if (!check("P436 Difference magnitude overflow",
+            !limitGravityWellForceRate(
+                parameters, origin, extremeDiagonal,
+                0.02, force) &&
+            force[0] == 0.0 &&
+            force[1] == 0.0 &&
+            force[2] == 0.0))
+        {
+            return 1;
+        }
+
+        // P4-2の力覚上限制限とP4-3の変化量制限を併用する。
+        const double targetPosition[3] = {
+            30.0, 40.0, 0.0
+        };
+
+        double clampedForce[3] = {};
+
+        if (!check("P437 Combined force and rate limits",
+            calculateGravityWellForce(
+                parameters, origin, targetPosition,
+                clampedForce) &&
+            limitGravityWellForceRate(
+                parameters, origin, clampedForce,
+                0.02, force) &&
+            std::abs(clampedForce[0] - 0.6) <= tolerance &&
+            std::abs(clampedForce[1] - 0.8) <= tolerance &&
+            std::abs(force[0] - 0.12) <= tolerance &&
+            std::abs(force[1] - 0.16) <= tolerance &&
+            force[2] == 0.0 &&
+            std::hypot(force[0], force[1], force[2])
+            <= *parameters.maxForce_N + tolerance &&
+            std::abs(
+                std::hypot(force[0], force[1], force[2])
+                - 0.2) <= tolerance))
+        {
+            return 1;
+        }
+    }
+
+    fprintf(stderr,
+        "P4-3 Force rate limit tests: 19 passed, 0 failed\n");
 
     return 0;
 }
